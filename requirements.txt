@@ -1,0 +1,9 @@
+langgraph
+langchain-ollama
+chromadb
+rank-bm25
+httpx
+pytest
+streamlit
+fastembed
+langchain-openai
