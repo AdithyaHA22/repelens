@@ -83,8 +83,8 @@ No hosting, no human-approval step (removed by decision). Local-only by default;
     easier than real ones** (they share vocabulary with the chunk), so absolute numbers are optimistic; real held-out issues would be better
     but the FastAPI issue yield was too poor (see §6).
   - *Variants (ablation):* `dense` (vector only) → `hybrid` (keyword-first + BM25/dense RRF) → `rerank` (+ cross-encoder) → `agent` (full graph).
-    Retrieval variants always report hit@6 and MRR; `--answers` also generates + judges answers; the agent always answers.
-  - *Metrics:* hit@6, MRR, answer correctness (LLM judge, skipped for refusals which count as wrong), false-refusal rate on answerable,
+    Retrieval variants always report hit@5 (fixed `EVAL_K`) and MRR; `--answers` also generates + judges answers; the agent always answers.
+  - *Metrics:* hit@5, MRR, answer correctness (LLM judge, skipped for refusals which count as wrong), false-refusal rate on answerable,
     refusal rate on unanswerable, tokens/q, s/q; agent-only: gold doc in the pool, first tool was `search_docs`, verified rate, mean rewrites.
   - *Judge calibration:* `calibrate` exports 15 agent answers to `eval/<repo>/hand_grades.csv`; fill in the human column and run `agreement`.
   - *Output:* `docs/results.md` (written by `report`). Runs are resumable (results appended per variant, finished ids skipped).
@@ -102,7 +102,7 @@ No hosting, no human-approval step (removed by decision). Local-only by default;
   titles/paths are escaped in the UI. **Decision:** reject (UNSURE + `rejected_draft` kept in the log) rather than silently edit.
 - **Input/ingest safety.** `slug()` only accepts `owner/name`, because `ingest()` deletes the folder it maps to (`..` used to wipe the
   project). `ingest()` now wipes the old index only after clone, issues and embedding succeed. `doc_chunks` skips files that resolve
-  outside the clone (symlink to a local secret) and files over 500 KB.
+  outside the clone (symlink to a local secret) and files over 2 MB.
 - **Ingest scan.** `suspicious()` (regex tells: "ignore previous instructions", "reveal the system prompt", "you are now", fake `<doc>` tags,
   `"supported": true`, hidden Unicode) flags chunks; flagged chunks are stored but excluded from search. **Decision:** exclude rather than
   down-weight, accepting that a doc that legitimately discusses prompt injection is hidden (visible in the Chunks tab `flagged` column).
@@ -112,7 +112,7 @@ No hosting, no human-approval step (removed by decision). Local-only by default;
   500k on OpenAI and off on Ollama. Evals are exempt because they run with `log=False`.
 - **Known limits:** the gate is not claim-level entailment; the "untrusted" fencing and the regex scan are soft controls (paraphrases get
   through); issue `Q:` text is still written by anyone; the budget is per machine, not per user.
-- Evidence is capped to `TOP_EVIDENCE` (5) chunks, chosen by the reranker against the original question; the original question is always query #1.
+- Evidence is capped to `TOP_EVIDENCE` (8) chunks, chosen by the reranker against the original question; the original question is always query #1.
 - Step cap: `MAX_RETRIES = 2` in `agent.py`; exhausting it returns the "couldn't find a reliable answer" message.
 - Local 8B models emit malformed JSON sometimes → `_json_call` retries once, then returns `{}` (treated as not-sufficient / unsupported).
 
@@ -209,13 +209,12 @@ No hosting, no human-approval step (removed by decision). Local-only by default;
 
 ## 7. Known gaps / backlog
 0c. **[DONE, see §6]** FastAPI code examples were not in the index. The docs pull code in with `{* ../../docs_src/... hl[..] *}` directives (446 of them in 92 of 159 indexed doc files); `chunk_markdown` keeps the directive text, not the code, so how-to questions (e.g. OAuth2+JWT) get prose only, the grader correctly says "insufficient", and the agent refuses. Raising `TOP_EVIDENCE` 5→8, `EVIDENCE_CHARS` 1200→1500 and merging adjacent chunks did **not** fix the live OAuth2/JWT question (`jwt.decode` and `OAuth2PasswordBearer` appear in no chunk). Fix: inline the referenced `docs_src` file (with its line highlights) at ingest, then re-ingest and re-run the eval. Likely a main cause of the 12% false refusals.
-0. Re-run the full 48 after the verify change (about 20 min, ~200k tokens) and compare with the previous table. Optional: one revise pass using `verify_reason` before
-   refusing (only if refusals persist). Also `calibrate` the judge by hand (15 answers) and make it tolerate omitted detail.
+0. **[DONE, 3 sets run, see §6]** Full evals re-run. Still open: `calibrate` the judge by hand (a second judge, `qwen3:8b`, agreed with the OpenAI judge on 90%, but neither is checked against hand grades); investigate the 3 false refusals on set 3 (8%); optional revise pass using `verify_reason` before refusing.
 0b. Harder eval set: paraphrased questions, real held-out issues (needs the issue-selection fix).
-1. Re-ingest FastAPI with the new stack and smoke-test `ask` (migration code done; verify end to end).
+1. **[DONE]** FastAPI re-ingested (with inlined code) and smoke-tested.
 2. Confirm the Qwen3-Embedding query-instruction format against its model card.
 3. Fix issue selection; decide on a second repo.
-4. Eval harness + ablation tables.
+4. **[DONE]** Eval harness + ablation tables (`docs/results.md`, `eval_set2/`, `eval_set3/`).
 5. Langfuse tracing, MCP wrapping, then (later) hosting/multi-repo UI.
-5b. Injection hardening: the red-team harness exists (`redteam.py`) but did not discriminate with a strong model; run it on a weaker local model and add harder attacks. False refusals from the URL gate/scan look low (2% on both eval sets).
+5b. Injection hardening: the red-team found that the URL gate accepts links written into a retrieved chunk (`fake_url`, 2/2 succeeded with guards on, see §6): decide whether to restrict links to hosts of the evidence `url` metadata (closes it, rejects legitimate external links). The citation check was still never exercised by a real model output. False refusals from the URL gate/scan look low (2% on both eval sets).
 6. Verify the Qwen3-Embedding license on its Hugging Face card before citing it.
