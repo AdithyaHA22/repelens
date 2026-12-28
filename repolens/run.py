@@ -24,14 +24,14 @@ def _cost(tokens: dict) -> float | None:
     return 0.0 if PROVIDER == "ollama" else None
 
 
-def ask(repo: str, question: str, agent, log: bool = True) -> dict:
+def ask(repo: str, question: str, agent, log: bool = True, on_step=None) -> dict:
     if len(question) > MAX_QUESTION_CHARS:
         raise LimitError(f"question is {len(question)} characters; the limit is {MAX_QUESTION_CHARS} (REPOLENS_MAX_QUESTION_CHARS)")
     if log and DAILY_TOKEN_BUDGET and _tokens_today() >= DAILY_TOKEN_BUDGET:
         raise LimitError(f"daily token budget of {DAILY_TOKEN_BUDGET} reached (REPOLENS_DAILY_TOKEN_BUDGET); try again tomorrow (UTC)")
     handler = UsageMetadataCallbackHandler()
     t0 = time.perf_counter()
-    out = agent(question, {"callbacks": [handler]})
+    out = agent(question, {"callbacks": [handler]}, **({"on_step": on_step} if on_step else {}))
     duration = round(time.perf_counter() - t0, 2)
     tokens = {k: sum(u.get(k, 0) for u in handler.usage_metadata.values())
               for k in ("input_tokens", "output_tokens", "total_tokens")}

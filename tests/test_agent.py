@@ -156,3 +156,26 @@ def test_tool_choice_llm_is_skipped_for_plain_docs_questions_and_used_for_releas
     assert ask("What changed in version 0.100 of FastAPI?")[1] == 1
     assert ask("Why do I get a validation error?")[1] == 1
     assert not NEEDS_TOOL_CHOICE.search("How do I run code at startup and shutdown?")
+
+
+def test_on_step_reports_each_node_and_returns_the_same_result():
+    seen = []
+    agent = build_agent("x/y", FakeLLM(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, hits, k: hits[:k])
+    out = agent("how do I fix a startup error?", on_step=lambda s: seen.append(s["trace"][-1].split(":")[0]))
+    assert seen[0] == "plan" and seen[-1] == "verify" and out["answer"] == "Use lifespan [1]." and out["verified"]
+
+
+def test_fast_verify_skips_the_llm_check_only_on_first_pass_answers(monkeypatch):
+    import repolens.agent as agent_mod
+    monkeypatch.setattr(agent_mod, "FAST_VERIFY", True)
+    out = run(FakeLLM(sufficient_after=1, supported=False))  # the LLM verifier would reject this, but it is skipped
+    assert out["verified"] and "skipped" in out["verify_reason"]
+    out = run(FakeLLM(sufficient_after=2, supported=False))  # one rewrite happened: the LLM check runs and rejects
+    assert not out["verified"] and out["answer"] == UNSURE
+
+
+def test_second_rerank_is_skipped_when_the_whole_pool_fits():
+    calls = []
+    agent = build_agent("x/y", FakeLLM(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, h, k: calls.append(1) or h[:k])
+    agent("how do I fix a startup error?")
+    assert calls == []

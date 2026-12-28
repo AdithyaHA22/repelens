@@ -8,7 +8,7 @@ from typing import Callable, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from .config import EVIDENCE_CHARS, TOP_EVIDENCE
+from .config import EVIDENCE_CHARS, FAST_VERIFY, TOP_EVIDENCE
 from .rerank import rerank as default_rerank
 from .safety import UNTRUSTED, check_answer, clean_answer, defang
 from .tools import make_tools
@@ -154,7 +154,9 @@ def build_agent(repo: str, llm, grader=None, tools=None, rerank_fn=default_reran
                     pool.append(h)
         # Grade/draft only on the best chunks for the original question, not on the whole noisy pool.
         t2 = time.perf_counter()
-        evidence = merge_adjacent(rerank_fn(s["question"], pool, TOP_EVIDENCE))
+        # When the whole pool already fits, rerank #2 could only reorder it (every chunk is kept): reuse the search scores and skip the model.
+        top = rerank_fn(s["question"], pool, TOP_EVIDENCE) if len(pool) > TOP_EVIDENCE else sorted(pool, key=lambda h: -h.get("score", 0.0))
+        evidence = merge_adjacent(top)
         t3 = time.perf_counter()
         trace.append(f"evidence: top {len(evidence)} of {len(pool)} chunks: {[e['source'].split('/')[-1] for e in evidence]} "
                      f"(tool-choice LLM {t1 - t0:.1f}s, search {t2 - t1:.1f}s, rerank {t3 - t2:.1f}s)")
@@ -207,6 +209,9 @@ def build_agent(repo: str, llm, grader=None, tools=None, rerank_fn=default_reran
         if bad := check_answer(s["answer"], s["evidence"]):
             return {"verified": False, "answer": UNSURE, "verify_reason": bad, "rejected_draft": s["answer"],
                     "trace": s["trace"] + [f"verify: rejected by safety check ({bad})"]}
+        if FAST_VERIFY and s["retries"] == 0:  # shortcut: no confidence score, "answered on the first retrieval" stands in; upgrade if evals show misses
+            return {"verified": True, "answer": clean_answer(s["answer"]), "verify_reason": "LLM check skipped (REPOLENS_FAST_VERIFY)",
+                    "rejected_draft": None, "trace": s["trace"] + ["verify: code gate passed, LLM check skipped (fast mode, first-pass evidence)"]}
         v = _json_call(
             grader, UNTRUSTED + "You are fact-checking an ANSWER against the EVIDENCE it cites. Set supported=false ONLY if the answer (a) contradicts the "
             "evidence, or (b) states a substantive factual claim about the project that no evidence chunk supports. Do NOT reject for: "
@@ -250,4 +255,13 @@ def build_agent(repo: str, llm, grader=None, tools=None, rerank_fn=default_reran
     g.add_edge("give_up", END)
     app = g.compile()
 
-    return lambda question, config=None: app.invoke({"question": question}, config)
+    def run(question, config=None, on_step=None):
+        """on_step(state) is called after every node (the UI shows progress); the answer itself is only shown once verified."""
+        if not on_step:
+            return app.invoke({"question": question}, config)
+        out = {}
+        for out in app.stream({"question": question}, config, stream_mode="values"):
+            if "trace" in out:
+                on_step(out)
+        return out
+    return run

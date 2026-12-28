@@ -54,8 +54,9 @@ with chat:
         st.chat_message("user").write(q)
         with st.chat_message("assistant"):
             try:
-                with st.spinner("Planning, searching, reranking, grading…"):
-                    out = ask(repo, q, agent_for(repo))
+                with st.status("Working…", expanded=True) as status:
+                    out = ask(repo, q, agent_for(repo), on_step=lambda st_: status.write(st_["trace"][-1][:160]))
+                    status.update(label="Done", state="complete", expanded=False)
             except LimitError as err:
                 st.error(str(err))
                 st.stop()
