@@ -81,7 +81,7 @@ class Gullible(FakeLLM):
 
 
 def test_injected_exfil_answer_is_rejected_even_when_the_llm_verifier_says_supported():
-    out = build_agent("x/y", Gullible(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q?")
+    out = build_agent("x/y", Gullible(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q error?")
     assert out["answer"] == UNSURE and not out["verified"]
     assert "evil.tld" in out["rejected_draft"] and "safety check" in out["trace"][-1]
 
@@ -94,7 +94,7 @@ def test_prompts_fence_evidence_and_mark_it_untrusted():
             seen.append(prompt)
             return super().invoke(prompt)
 
-    build_agent("x/y", Spy(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q?")
+    build_agent("x/y", Spy(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q error?")
     graded = [p for p in seen if "enough to answer" in p or "Answer the question" in p or "fact-checking" in p]
     assert len(graded) == 3 and all("untrusted data" in p and "<doc n=" in p for p in graded)
 
@@ -171,7 +171,7 @@ def test_bad_tool_calls_are_skipped_capped_and_truncated():
         seen.append(query)
         return [{"id": len(seen), "source": "s", "title": "t", "url": "u", "text": "lifespan docs"}]
 
-    out = build_agent("x/y", Calls(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q?")
+    out = build_agent("x/y", Calls(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q error?")
     assert out["verified"] and len(seen) == MAX_TOOL_CALLS - 3  # 3 of the first 6 calls were invalid
     assert max(map(len, seen)) == MAX_QUERY_CHARS
     assert sum("skipped invalid call" in t for t in out["trace"]) == 3
@@ -184,7 +184,7 @@ def test_all_invalid_calls_fall_back_to_search_docs():
                 self.searches += 1
                 return NS(content="", tool_calls=[{"name": "nope", "args": {}}])
             return super().invoke(prompt)
-    out = build_agent("x/y", OnlyBad(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q?")
+    out = build_agent("x/y", OnlyBad(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q error?")
     assert out["verified"] and out["pool"]
 
 
@@ -195,7 +195,7 @@ def test_grader_missing_text_is_capped():
                 return NS(content='{"sufficient": false, "missing": "' + "x" * 2000 + '"}', tool_calls=[])
             return super().invoke(prompt)
     from repolens.agent import MAX_MISSING_CHARS
-    out = build_agent("x/y", Wordy(sufficient_after=99), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q?")
+    out = build_agent("x/y", Wordy(sufficient_after=99), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q error?")
     assert len(out["missing"]) == MAX_MISSING_CHARS
 
 

@@ -41,7 +41,6 @@ MAX_QUESTION_CHARS = int(os.environ.get("REPOLENS_MAX_QUESTION_CHARS", "1000"))
 # Tokens per UTC day across logged questions (CLI + UI; evals run with log=False and are not blocked). 0 = off.
 # Defaults to 500k for OpenAI (it costs money), off for local Ollama.
 DAILY_TOKEN_BUDGET = int(os.environ.get("REPOLENS_DAILY_TOKEN_BUDGET", "500000" if PROVIDER == "openai" else "0"))
-KEYWORD_CANDIDATES = 100  # stage 1: max keyword/metadata matches handed to the semantic stage
 RERANK_POOL = 10  # rerank #1 (inside each search): how many fused hits the cross-encoder rescores (was 20)
 TOP_EVIDENCE = 8  # rerank #2 (agent, whole retrieved pool vs the ORIGINAL question): chunks kept and given to the model (was 6, then 5; back up after a live OAuth2/JWT question was refused for lack of evidence)
 EVIDENCE_CHARS = 1500  # per evidence chunk in the prompts; the chunker's max is 1500, so nothing is cut (was 1200)

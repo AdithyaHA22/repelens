@@ -3,9 +3,10 @@
 gen        build a synthetic question set from the indexed docs (+ unanswerable questions)
 run        run ablation variants over it; results are appended per variant (resumable)
 report     aggregate results into docs/results.md
+ragas      RAGAS faithfulness / relevancy / context precision on a sample of agent answers (see ragas_eval.py)
 calibrate  export a sample for hand-grading; agreement compares the LLM judge with your grades
 
-Variants: dense (vector only) -> hybrid (keyword-first + BM25/dense RRF) -> rerank (+cross-encoder) -> agent (full graph).
+Variants: dense (vector only) -> rerank (+cross-encoder) -> agent (full graph). A `hybrid` variant (BM25 + dense) existed until it was removed; its old result files are not reported.
 Questions are LLM-written from a doc chunk, so they are easier than real user questions: read absolute numbers with that in mind.
 """
 import csv
@@ -24,10 +25,9 @@ from .index import get_index
 from .run import ask
 
 SKIP_SOURCES = ("release-notes", "contributing", "_llm-test", "help-fastapi", "external-links", "newsletter", "fastapi-people", "management")
-VARIANTS = ("dense", "hybrid", "rerank", "agent")
+VARIANTS = ("dense", "rerank", "agent")
 EVAL_K = 5  # hit@K / MRR cutoff and retrieval-variant k. Fixed so numbers stay comparable when TOP_EVIDENCE changes (it was 5, now 8)
-SETTINGS = {"dense": dict(keywords=False, use_rerank=False), "hybrid": dict(keywords=True, use_rerank=False),
-            "rerank": dict(keywords=True, use_rerank=True)}
+SETTINGS = {"dense": dict(use_rerank=False), "rerank": dict(use_rerank=True)}
 
 
 JUDGE_MODEL = os.environ.get("REPOLENS_JUDGE_MODEL")  # a local Ollama model that judges answers instead of the answering model
@@ -214,6 +214,9 @@ def main(args: list[str]) -> None:
             int(opts["agent_limit"]) if "agent_limit" in opts else None)
     elif cmd == "report":
         print(report(repo, opts.get("out", "docs/results.md")))
+    elif cmd == "ragas":
+        from .ragas_eval import run as ragas_run  # optional dependency, imported only when asked for
+        ragas_run(repo, int(opts.get("limit", 20)))
     elif cmd == "calibrate":
         calibrate(repo)
     elif cmd == "agreement":

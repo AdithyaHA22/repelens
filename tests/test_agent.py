@@ -35,7 +35,7 @@ def search_docs(query: str, n: int = 0) -> list[dict]:
 
 
 def run(llm):
-    return build_agent("x/y", llm, tools=[search_docs], rerank_fn=lambda q, hits, k: hits[:k])("how do I run startup code?")
+    return build_agent("x/y", llm, tools=[search_docs], rerank_fn=lambda q, hits, k: hits[:k])("how do I fix a startup error?")
 
 
 def test_rewrites_until_sufficient_then_answers():
@@ -69,7 +69,7 @@ def test_bad_json_is_retried_once():
 
 def test_original_question_is_always_the_first_query():
     out = run(FakeLLM(sufficient_after=1))
-    assert out["queries"][0] == "how do I run startup code?"
+    assert out["queries"][0] == "how do I fix a startup error?"
 
 
 def test_evidence_is_capped_to_top_chunks():
@@ -99,3 +99,60 @@ def test_adjacent_chunks_from_one_doc_are_merged_in_document_order():
     assert [e["id"] for e in out] == ["7", "20", "8"]  # best chunk keeps its slot
     assert out[0]["text"] == "first\n\nsecond" and out[0]["title"] == "A / B" and out[0]["score"] == 0.9 and out[0]["merged"] == ["6", "7"]
     assert merge_adjacent([{"id": "x", "source": "s", "title": "t", "text": "t"}] * 2)[0]["text"] == "t"  # non-numeric ids pass through
+
+
+def test_grade_and_draft_run_at_the_same_time_and_a_draft_for_insufficient_evidence_is_discarded():
+    import threading
+
+    class Meet(FakeLLM):
+        """The grade call and the draft call each wait for the other: sequential execution would time out and raise."""
+        barrier = threading.Barrier(2, timeout=5)
+
+        def invoke(self, prompt):
+            if "enough to answer" in prompt or "Answer the question" in prompt:
+                Meet.barrier.wait()
+            return super().invoke(prompt)
+
+    out = run(Meet(sufficient_after=1))
+    assert out["verified"] and out["answer"] == "Use lifespan [1]."
+    assert any(t.startswith("draft: kept, ran in parallel") for t in out["trace"])
+
+    out = run(FakeLLM(sufficient_after=2))  # first round insufficient: its speculative draft is thrown away
+    assert [t.split(",")[0] for t in out["trace"] if t.startswith("draft:")] == ["draft: discarded", "draft: kept"]
+
+
+def test_a_failed_speculative_draft_does_not_break_a_run_that_rewrites():
+    class DraftFailsOnce(FakeLLM):
+        failed = False
+
+        def invoke(self, prompt):
+            if "Answer the question" in prompt and not DraftFailsOnce.failed:
+                DraftFailsOnce.failed = True
+                raise RuntimeError("model hiccup")
+            return super().invoke(prompt)
+
+    out = run(DraftFailsOnce(sufficient_after=2))
+    assert out["verified"] and out["retries"] == 1
+
+
+def test_tool_choice_llm_is_skipped_for_plain_docs_questions_and_used_for_release_or_error_cues():
+    from repolens.agent import NEEDS_TOOL_CHOICE
+
+    class Counting(FakeLLM):
+        calls = 0
+
+        def invoke(self, prompt):
+            Counting.calls += "Call tools now" in prompt
+            return super().invoke(prompt)
+
+    def ask(q):
+        Counting.calls = 0
+        out = build_agent("x/y", Counting(sufficient_after=0), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])(q)
+        return out, Counting.calls
+
+    out, n = ask("How do I enable CORS?")
+    assert n == 0 and out["verified"] and len(out["pool"]) >= 1
+    assert any(t.startswith("tools: tool-choice LLM skipped") for t in out["trace"])
+    assert ask("What changed in version 0.100 of FastAPI?")[1] == 1
+    assert ask("Why do I get a validation error?")[1] == 1
+    assert not NEEDS_TOOL_CHOICE.search("How do I run code at startup and shutdown?")

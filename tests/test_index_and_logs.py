@@ -22,17 +22,17 @@ def ix(tmp_path, monkeypatch):
     return index_mod.Index("o/r")
 
 
-def test_keyword_stage_runs_first_and_respects_metadata(ix, monkeypatch):
-    monkeypatch.setattr(index_mod, "MIN_KEYWORD_HITS", 1)
-    assert ix.candidates("lifespan startup", None, None) == ["0", "2"]  # keyword narrowing
-    assert ix.candidates("lifespan", "issue", None) == ["2"]  # kind filter
-    assert ix.candidates("lifespan", None, "advanced") == ["1"]  # path filter; no keyword match inside it -> whole filtered set
-    assert set(ix.candidates("lifespan", None, "nonexistent")) == {"0", "2"}  # bad path filter is ignored, keyword stage still narrows
+def test_metadata_filter_and_bad_path_filter(ix):
+    assert ix.candidates(None, None) == ["0", "1", "2"]
+    assert ix.candidates("issue", None) == ["2"]  # kind filter
+    assert ix.candidates(None, "advanced") == ["1"]  # path filter
+    assert ix.candidates(None, "nonexistent") == ["0", "1", "2"]  # a path filter that matches nothing is ignored
 
 
-def test_sparse_keywords_fall_back_to_semantic_over_filtered_set(ix):
-    assert set(ix.candidates("lifespan", None, None)) == {"0", "1", "2"}  # < MIN_KEYWORD_HITS matches -> don't narrow
-    assert [h["id"] for h in ix.search("zzz unknown", k=2, kind="docs")][0] == "0"
+def test_search_is_dense_only_and_skips_flagged_chunks(ix):
+    assert [h["id"] for h in ix.search("zzz unknown", k=2, kind="docs")][0] == "0"  # nearest by vector, no keyword needed
+    ix.metas[0]["suspicious"] = True
+    assert "0" not in [h["id"] for h in ix.search("zzz unknown", k=3)]
 
 
 def test_ask_logs_only_needed_sources_without_url(tmp_path, monkeypatch):

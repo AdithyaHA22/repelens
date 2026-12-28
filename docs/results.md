@@ -5,7 +5,6 @@
 | variant | hit@5 | MRR | answer correct | false refusals | refuses unanswerable | tokens/q | s/q |
 |---|---|---|---|---|---|---|---|
 | dense | 95% (38/40) | 0.82 | n/a | n/a | n/a | n/a | 2.5 |
-| hybrid | 90% (36/40) | 0.78 | n/a | n/a | n/a | n/a | 2.5 |
 | rerank | 98% (39/40) | 0.88 | n/a | n/a | n/a | n/a | 4.2 |
 | agent | 98% (39/40) | 0.85 | 80% (32/40) | 2% (1/40) | 100% (8/8) | 5439 | 22.6 |
 

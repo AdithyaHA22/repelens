@@ -33,3 +33,10 @@ def test_rank_and_report_metrics(tmp_path, monkeypatch):
     assert "50% (1/2)" in agent_row  # answer correct
     assert "100% (1/1)" in agent_row  # refuses the unanswerable question
     assert "gold doc in retrieved pool 50% (1/2)" in text
+
+
+def test_ragas_summary_skips_nan_and_missing_scores():
+    from repolens.ragas_eval import summarize
+    rows = [{"faithfulness": 1.0, "answer_relevancy": float("nan")}, {"faithfulness": 0.5, "answer_relevancy": None}]
+    s = summarize(rows)
+    assert s["faithfulness"] == (0.75, 2) and s["answer_relevancy"] == (None, 0)

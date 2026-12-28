@@ -11,7 +11,7 @@ question -> plan -> retrieve -> grade -> (rewrite -> retrieve)* -> draft -> veri
                                    \-> give up ("can't tell") when evidence stays insufficient
 ```
 
-- **Retrieval (3 stages):** metadata + BM25 keyword filter, dense search fused with BM25 by RRF, then a cross-encoder rerank (`bge-reranker-v2-m3`). The agent reranks again over everything it gathered.
+- **Retrieval (2 stages):** metadata filter, then dense search over the filtered chunks and a cross-encoder rerank (`bge-reranker-v2-m3`). A BM25 hybrid stage was tried and removed because it never beat dense search in the evals. The agent reranks again over everything it gathered.
 - **Embeddings:** `qwen3-embedding:4b` via Ollama. Vectors in Chroma.
 - **Ingest:** clones the repo, inlines the code examples the docs pull in with `{* ... *}`, chunks Markdown fence-aware, and embeds.
 - **Safety:** retrieved text is treated as untrusted. Evidence is fenced, an ingest scan excludes injection-looking chunks, a deterministic gate rejects fake `[n]` citations and URLs not in the evidence, and markdown images are stripped. There are also question-length and daily-token limits.
@@ -47,7 +47,7 @@ Synthetic questions written from doc chunks (40 answerable + 8 unanswerable per 
 | unanswerable refused | 8/8 | 8/8 | 8/8 |
 | tokens/q, s/q | 5.4k, 22.6 | 5.5k, 22.7 | 5.5k, 25.7 |
 
-Reranking was the best retrieval variant; hybrid was no better than dense on this corpus. Fixing the missing code examples cut false refusals from 12% to 2%. Caveats: questions are synthetic and easier than real ones, n=40 per set, and the judge isn't calibrated against hand grades (the two judges agreed on 90% of 80 answers). Details: [`docs/results.md`](docs/results.md).
+Reranking was the best retrieval variant; a BM25 hybrid stage was no better than dense on this corpus, so it was removed. Fixing the missing code examples cut false refusals from 12% to 2%. Caveats: questions are synthetic and easier than real ones, n=40 per set, and the judge isn't calibrated against hand grades (the two judges agreed on 90% of 80 answers). Details: [`docs/results.md`](docs/results.md). An optional RAGAS cross-check (`python -m repolens eval ragas fastapi/fastapi limit=20`) scores faithfulness, answer relevancy and context precision with the local judge.
 
 ```bash
 python -m repolens eval gen fastapi/fastapi seed=3 exclude=eval/fastapi__fastapi/questions.jsonl

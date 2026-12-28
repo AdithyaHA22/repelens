@@ -1,7 +1,9 @@
 """Agentic RAG: plan -> retrieve (LLM tool calling) -> grade -> [rewrite -> retrieve] -> draft -> verify."""
+import contextvars
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -15,6 +17,11 @@ MAX_RETRIES = 2
 MAX_TOOL_CALLS = 6  # per retrieve step; the model decides the calls, so cap them
 MAX_QUERY_CHARS = 300
 MAX_MISSING_CHARS = 200  # grader output feeds the rewrite prompt, and the grader read untrusted evidence
+# Questions that may need the issue or release-note tools. Everything else goes straight to search_docs with no tool-choice LLM call
+# (in the evals the model picked search_docs 100% of the time on docs questions).
+# shortcut: keyword guess, so a release/issue question phrased without these words is searched in the docs only; upgrade to a router model if evals show misses.
+NEEDS_TOOL_CHOICE = re.compile(r"\b(releas\w*|version\w*|changelog|changed|new in|deprecat\w*|breaking|upgrad\w*|migrat\w*|issues?|bugs?|errors?|exceptions?|traceback|fail\w*|crash\w*)\b|\d+\.\d+", re.I)
+
 UNSURE = "I couldn't find a reliable answer to this in the indexed docs and issues."
 
 
@@ -119,12 +126,15 @@ def build_agent(repo: str, llm, grader=None, tools=None, rerank_fn=default_reran
     def retrieve(s: State) -> State:
         # The model chooses which tool(s) to call for these queries (tool calling).
         t0 = time.perf_counter()
+        choose = bool(NEEDS_TOOL_CHOICE.search(s["question"]))
         msg = tool_llm.invoke(
             "Use the search tools to gather evidence for these queries. Docs for how-to/concepts, "
-            f"issues for errors/bugs. Call tools now.\n\nQueries: {s['queries']}")
+            f"issues for errors/bugs. Call tools now.\n\nQueries: {s['queries']}") if choose else None
         pool, trace = list(s["pool"]), list(s["trace"])
+        if not choose:
+            trace.append("tools: tool-choice LLM skipped (no release/issue/error cue), searching docs")
         calls = []
-        for c in (msg.tool_calls or [])[:MAX_TOOL_CALLS]:
+        for c in ((msg.tool_calls if msg else None) or [])[:MAX_TOOL_CALLS]:
             t, args = by_name.get(c.get("name")), c.get("args")
             # model output is untrusted: known tool only, only args in the tool's schema, query is a short string
             if t is None or not isinstance(args, dict) or not isinstance(args.get("query"), str):
@@ -151,12 +161,37 @@ def build_agent(repo: str, llm, grader=None, tools=None, rerank_fn=default_reran
         return {"pool": pool, "evidence": evidence, "trace": trace}
 
     def grade(s: State) -> State:
-        g = _json_call(
-            grader, UNTRUSTED + "Do these evidence chunks contain enough to answer the question? Reply with JSON only: "
-            '{"sufficient": true|false, "missing": "what is missing"}\n\n'
-            f"Question: {s['question']}\n\nEvidence:\n{_ev_block(s['evidence'])}")
-        return {"missing": "" if g.get("sufficient") else defang(str(g.get("missing") or "unknown"))[:MAX_MISSING_CHARS],
-                "trace": s["trace"] + [f"grade: sufficient={bool(g.get('sufficient'))}"]}
+        """Grades the evidence and drafts the answer at the same time: when the evidence is sufficient (most questions) the draft is
+        already done; when it is not, the draft is thrown away (its tokens are wasted) and the agent rewrites and retrieves again."""
+        def timed_call(fn):
+            t0 = time.perf_counter()
+            try:
+                return fn(), time.perf_counter() - t0, None
+            except Exception as e:  # a failed speculative draft must not break a run that is going to rewrite anyway
+                return None, time.perf_counter() - t0, e
+
+        def grade_call():
+            return _json_call(
+                grader, UNTRUSTED + "Do these evidence chunks contain enough to answer the question? Reply with JSON only: "
+                '{"sufficient": true|false, "missing": "what is missing"}\n\n'
+                f"Question: {s['question']}\n\nEvidence:\n{_ev_block(s['evidence'])}")
+
+        def draft_call():
+            return _text(llm.invoke(draft_prompt(s["question"], s["evidence"])))
+
+        with ThreadPoolExecutor(2) as ex:  # each thread gets its own copy of the context so token-counting callbacks still apply
+            fg = ex.submit(contextvars.copy_context().run, timed_call, grade_call)
+            fd = ex.submit(contextvars.copy_context().run, timed_call, draft_call)
+            (g, tg, eg), (answer, td, ed) = fg.result(), fd.result()
+        if eg:
+            raise eg
+        ok = bool(g.get("sufficient"))
+        if ok and ed:
+            raise ed
+        out = {"missing": "" if ok else defang(str(g.get("missing") or "unknown"))[:MAX_MISSING_CHARS],
+               "trace": s["trace"] + [f"grade: sufficient={ok} [{tg:.1f}s]",
+                                      f"draft: {'kept' if ok else 'discarded'}, ran in parallel with grade [{td:.1f}s]"]}
+        return out | ({"answer": answer} if ok else {})
 
     def rewrite(s: State) -> State:
         extra = _json_call(
@@ -166,9 +201,6 @@ def build_agent(repo: str, llm, grader=None, tools=None, rerank_fn=default_reran
             'topic. JSON only: {"queries": [...]}').get("queries") or []
         qs = _queries(s["question"], extra)
         return {"queries": qs, "retries": s["retries"] + 1, "trace": s["trace"] + [f"rewrite: {qs}"]}
-
-    def draft(s: State) -> State:
-        return {"answer": _text(llm.invoke(draft_prompt(s["question"], s["evidence"])))}
 
     def verify(s: State) -> State:
         # Deterministic gate first: code decides even if the LLM verifier is fooled by an injected chunk.
@@ -192,7 +224,7 @@ def build_agent(repo: str, llm, grader=None, tools=None, rerank_fn=default_reran
 
     def after_grade(s: State) -> str:
         if not s["missing"]:
-            return "draft"
+            return "verify"
         return "rewrite" if s["retries"] < MAX_RETRIES else "give_up"
 
     def timed(name, fn):
@@ -206,15 +238,14 @@ def build_agent(repo: str, llm, grader=None, tools=None, rerank_fn=default_reran
         return run
 
     g = StateGraph(State)
-    for name, fn in [("plan", plan), ("retrieve", retrieve), ("grade", grade), ("rewrite", rewrite),
-                     ("draft", draft), ("verify", verify), ("give_up", give_up)]:
+    for name, fn in [("plan", plan), ("retrieve", retrieve), ("rewrite", rewrite), ("verify", verify), ("give_up", give_up)]:
         g.add_node(name, timed(name, fn))
+    g.add_node("grade", grade)  # writes its own two timed trace lines (grade, draft)
     g.add_edge(START, "plan")
     g.add_edge("plan", "retrieve")
     g.add_edge("retrieve", "grade")
-    g.add_conditional_edges("grade", after_grade, ["draft", "rewrite", "give_up"])
+    g.add_conditional_edges("grade", after_grade, ["verify", "rewrite", "give_up"])
     g.add_edge("rewrite", "retrieve")
-    g.add_edge("draft", "verify")
     g.add_edge("verify", END)
     g.add_edge("give_up", END)
     app = g.compile()

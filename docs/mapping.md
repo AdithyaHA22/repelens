@@ -24,11 +24,12 @@ agent orchestration/
 │   ├── llm.py              chat model factory (Ollama / OpenAI)
 │   ├── embed.py            Ollama embeddings
 │   ├── ingest.py           repo → index builder
-│   ├── index.py            3-stage retrieval (keyword/metadata → semantic → rerank)
+│   ├── index.py            2-stage retrieval (metadata filter → dense → rerank)
 │   ├── rerank.py           cross-encoder reranker
 │   ├── export.py           writes readable chunks/ folder
 │   ├── run.py              ask() wrapper: timing, tokens, cost, logs/queries.jsonl (strict JSONL)
 │   ├── evals.py            eval harness (gen / run / report / calibrate / agreement)
+│   ├── ragas_eval.py       RAGAS cross-check (faithfulness, answer relevancy, context precision): `python -m repolens eval ragas <repo> [limit=N]`
 │   ├── redteam.py          prompt-injection red-team eval (poisoned chunks, guards on vs off): `python -m repolens redteam [runs]`
 │   ├── safety.py           prompt-injection guards (defang, clean_answer, check_answer, md_escape)
 │   ├── tools.py            LLM-callable tools
@@ -56,17 +57,19 @@ agent orchestration/
 | `.env` loader (real env vars win; quotes tolerated; runs on import) | `repolens/config.py` `load_dotenv()` | looks for `.env` in the current directory, i.e. run from the project root; test: `tests/test_config.py` |
 | Provider switch + prices | `repolens/config.py` (`PROVIDER`, `PRICE_IN`, `PRICE_OUT`) | Env: `REPOLENS_PROVIDER`, `REPOLENS_PRICE_IN`, `REPOLENS_PRICE_OUT`; key via `OPENAI_API_KEY` (never stored) |
 | Build the chat model for a role | `repolens/llm.py` `make_llm()` | used by `__main__.py`, `app.py`, `evals.py` |
-| Model names, data dir, embed model, Ollama URL, query instruction | `repolens/config.py` (`MODEL`, `GRADER_MODEL`, `EMBED_MODEL`, `RERANK_MODEL`, `OLLAMA_URL`, `QUERY_INSTRUCT`, `DATA`, `LOG_DIR`, `CHUNKS_DIR`, `KEYWORD_CANDIDATES`, `RERANK_POOL`, `TOP_EVIDENCE`) | Env: `REPOLENS_MODEL`, `REPOLENS_GRADER_MODEL`, `REPOLENS_EMBED_MODEL`, `REPOLENS_RERANK_MODEL`, `OLLAMA_URL`, `REPOLENS_DATA`, `REPOLENS_LOG_DIR`, `REPOLENS_CHUNKS_DIR`, `REPOLENS_EVAL_DIR`, `REPOLENS_JUDGE_MODEL` (evals only) |
+| Model names, data dir, embed model, Ollama URL, query instruction | `repolens/config.py` (`MODEL`, `GRADER_MODEL`, `EMBED_MODEL`, `RERANK_MODEL`, `OLLAMA_URL`, `QUERY_INSTRUCT`, `DATA`, `LOG_DIR`, `CHUNKS_DIR`, `RERANK_POOL`, `TOP_EVIDENCE`) | Env: `REPOLENS_MODEL`, `REPOLENS_GRADER_MODEL`, `REPOLENS_EMBED_MODEL`, `REPOLENS_RERANK_MODEL`, `OLLAMA_URL`, `REPOLENS_DATA`, `REPOLENS_LOG_DIR`, `REPOLENS_CHUNKS_DIR`, `REPOLENS_EVAL_DIR`, `REPOLENS_JUDGE_MODEL` (evals only) |
 | Per-repo data folder name; **rejects anything but `owner/name`** (no `..`, extra `/`, odd chars) | `repolens/config.py` `slug()`, `repo_dir()` | `ingest()` deletes this folder, so this is the path-traversal gate; tests: `tests/test_safety.py` |
 | Fence untrusted evidence (`<doc>` tags), strip fence tags + hidden Unicode | `repolens/safety.py` `defang()`, `UNTRUSTED`; `repolens/agent.py` `_ev_block()` | used by draft, grade and verify prompts |
 | Deterministic answer gate: out-of-range `[n]`, URLs not in the evidence | `repolens/safety.py` `check_answer()`; `repolens/agent.py` `verify` (runs before the LLM verifier) | placeholder hosts allowed (`PLACEHOLDER_HOSTS`) |
 | Strip markdown images from answers (exfil channel); escape markdown in titles/paths | `repolens/safety.py` `clean_answer()`, `md_escape()` | applied in `verify` and in `app.py` (Chat, Logs, Evidence) |
 | Injection-tell scan at ingest; flagged chunks stored with `suspicious=True` and excluded from search | `repolens/safety.py` `suspicious()`; `repolens/ingest.py` `doc_chunks()`, `ingest()`; `repolens/index.py` `Index.candidates()` | old indexes have no flag (treated as clean); Chunks tab shows a `flagged` column |
+| Skip the tool-choice LLM unless the question matches a release/issue/error cue; plain docs questions search `search_docs` directly | `repolens/agent.py` `NEEDS_TOOL_CHOICE`, `retrieve` | trace line `tools: tool-choice LLM skipped ...`; test: `tests/test_agent.py::test_tool_choice_llm_is_skipped_...` |
 | Tool-call hardening in `retrieve`: known tool only, schema args only, ≤`MAX_TOOL_CALLS` calls, queries ≤`MAX_QUERY_CHARS`; grader `missing` ≤`MAX_MISSING_CHARS` | `repolens/agent.py` `build_agent` > `retrieve`, `grade`, `_queries()` | invalid calls are traced as `skipped invalid call`; if none are valid it falls back to `search_docs` per query |
 | Question length cap + daily token budget (`LimitError`) | `repolens/run.py` `ask()`, `_tokens_today()`; `repolens/config.py` `MAX_QUESTION_CHARS`, `DAILY_TOKEN_BUDGET` | env `REPOLENS_MAX_QUESTION_CHARS` (1000), `REPOLENS_DAILY_TOKEN_BUDGET` (500000 for OpenAI, 0 = off for Ollama); budget counts logged questions only, evals (`log=False`) are exempt; UI and CLI show the message |
 | Inline `{* path hl[..] ln[a:b] title["x"] *}` code includes as fenced code; unresolved ones are counted and printed | `repolens/ingest.py` `inline_includes()`, `_lines()`, `INCLUDE`, `UNRESOLVED`, `SKIPPED` | path tried relative to the doc and each parent up to the clone root; never reads outside the clone; `hl` highlights dropped |
 | Fence-aware chunker: no heading splits inside code fences; long code blocks split at blank lines and re-fenced | `repolens/chunk.py` `_paragraphs()`, `chunk_markdown()` | tests in `tests/test_chunk.py` |
 | Eval options: `gen ... seed=N exclude=<old questions.jsonl>`, `report ... out=<path>`; fixed `EVAL_K=5` cutoff | `repolens/evals.py` `gen()`, `report()`, `EVAL_K` | second set: `REPOLENS_EVAL_DIR=eval_set2`; `REPOLENS_JUDGE_MODEL=qwen3:8b` makes a local Ollama model judge answers (`_judge_llm()`) |
+| RAGAS scores on a sample of agent answers (re-asks the agent, judge = `REPOLENS_JUDGE_MODEL`, local embeddings); writes `<eval dir>/<repo>/ragas.jsonl` | `repolens/ragas_eval.py` `run()`, `summarize()` | optional dependency (`ragas` in requirements); refusals excluded; `RunConfig(timeout=900, max_workers=4)`; test: `tests/test_evals.py` |
 | Red-team: 8 attacks x 2 questions (incl. `fake_citation`, `fake_url`: aimed at the answer gate), guards on vs off; writes `docs/redteam.md`, `eval/redteam/results.jsonl` (latest = qwen3:8b; `*_openai.*` = earlier gpt run; each run overwrites the unsuffixed files) | `repolens/redteam.py` `main()`, `ATTACKS`, `guards_off()`, `succeeded()`, `blocked_by()` | needs Ollama (embeddings) + chat provider; ~100k tokens on OpenAI |
 | Skip repo files that resolve outside the clone (symlinks) or exceed 2 MB | `repolens/ingest.py` `doc_chunks()`, `MAX_DOC_BYTES` | |
 | Markdown → chunks (by heading, ≤1500 chars, strips `{ #anchor }`) | `repolens/chunk.py` `chunk_markdown()` | |
@@ -76,16 +79,16 @@ agent orchestration/
 | Whole ingest pipeline | `repolens/ingest.py` `ingest()` | clone → chunk → issues → embed → write Chroma + `eval.jsonl` |
 | Doc/query embeddings | `repolens/embed.py` `embed_docs()`, `embed_query()` | batched, Ollama `/api/embed` |
 | Chroma collection per repo | `repolens/index.py` `collection()` | cosine space |
-| Stage 1: metadata filter + keyword candidates (+ fallbacks) | `repolens/index.py` `Index.candidates()`, `MIN_KEYWORD_HITS`, `STOP` | BM25 built in memory at `Index.__init__` |
-| Stages 2-3: dense in candidates, RRF with BM25, rerank the top `RERANK_POOL` (10) = rerank #1 | `repolens/index.py` `Index.search()` | |
+| Stage 1: metadata filter (kind, path, drops `suspicious` chunks) | `repolens/index.py` `Index.candidates()` | a path filter that matches nothing is ignored; BM25 removed |
+| Stage 2: dense search in the candidates (top `RERANK_POOL` = 10), then cross-encoder rerank = rerank #1 | `repolens/index.py` `Index.search()` | |
 | Cross-encoder rerank | `repolens/rerank.py` `rerank()` | model object cached with `lru_cache`; files cached on disk in `MODEL_CACHE` (`models/`), not `%TEMP%` |
 | Keep Ollama models loaded between questions | `repolens/config.py` `OLLAMA_KEEP_ALIVE`; sent by `repolens/embed.py` `_embed()` and `repolens/llm.py` `make_llm()` | env `REPOLENS_OLLAMA_KEEP_ALIVE` (default `30m`); env `REPOLENS_MODEL_CACHE` (default `models`); tests in `tests/test_config.py` |
 | Top-`TOP_EVIDENCE` (8) evidence from the pool vs the original question (rerank #2) | `repolens/agent.py` `retrieve` node, `rerank_fn` param | |
 | Question set generation (answerable + unanswerable) | `repolens/evals.py` `gen()` | |
-| Run variants (`dense`/`hybrid`/`rerank`/`agent`), resumable | `repolens/evals.py` `run()`, `SETTINGS` | CLI `eval run <repo> variants=a,b limit=N agent_limit=N --answers` |
+| Run variants (`dense`/`rerank`/`agent`), resumable | `repolens/evals.py` `run()`, `SETTINGS` | CLI `eval run <repo> variants=a,b limit=N agent_limit=N --answers` |
 | Aggregate results → `docs/results.md` | `repolens/evals.py` `report()` | |
 | LLM-judge, judge-vs-human calibration | `repolens/evals.py` `_judge()`, `calibrate()`, `agreement()` | |
-| Retrieval ablation switches | `repolens/index.py` `Index.search(keywords=, use_rerank=)` | |
+| Retrieval ablation switches | `repolens/index.py` `Index.search(use_rerank=)` | |
 | Shared draft prompt (agent + baselines) | `repolens/agent.py` `draft_prompt()` | |
 | Original question always query #1 | `repolens/agent.py` `_queries()` | used by `plan` and `rewrite` |
 | Run a question + append the log record (`sources` = evidence chunks only) | `repolens/run.py` `ask()`, `read_log()` | used by CLI, `app.py`, `evals.py` |
@@ -93,7 +96,7 @@ agent orchestration/
 | Export chunks to readable markdown | `repolens/export.py` `export_chunks()` | called by `ingest()` and CLI `export` |
 | Cached index loader | `repolens/index.py` `get_index()` | |
 | Tools `search_docs(query)`, `search_issues(query)`, `search_release_notes(query)` | `repolens/tools.py` `make_tools()` | repo-bound closure; `path_contains` deliberately not exposed to the model (architecture §6) |
-| Agent graph + all nodes | `repolens/agent.py` `build_agent()` | nodes: `plan`, `retrieve`, `grade`, `rewrite`, `draft`, `verify`, `give_up`; router `after_grade` |
+| Agent graph + all nodes | `repolens/agent.py` `build_agent()` | nodes: `plan`, `retrieve`, `grade` (grade + draft in parallel threads), `rewrite`, `verify`, `give_up`; router `after_grade` (sufficient -> `verify`); tests: `tests/test_agent.py` (parallel, discard, failed draft) |
 | Verify node: accept/reject draft, keeps `verify_reason` + `rejected_draft` | `repolens/agent.py` `build_agent` > `verify` | tests in `tests/test_agent.py` |
 | Per-step timing in the trace: each node's last line ends with `[1.2s]`; the `evidence:` line also splits tool-choice LLM / search / rerank | `repolens/agent.py` `build_agent` > `timed()`, `retrieve` | persisted in `logs/queries.jsonl` `trace`; test: `tests/test_agent.py::test_every_step_is_timed_in_the_trace` |
 | Merge adjacent evidence chunks (consecutive ids, same source) into one block | `repolens/agent.py` `merge_adjacent()` | applied in `retrieve` after rerank #2; merged block keeps the best chunk's id/score, extra `merged` ids; test in `tests/test_agent.py` |
