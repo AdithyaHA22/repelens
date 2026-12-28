@@ -44,7 +44,7 @@ agent orchestration/
 │   └── test_safety.py
 ├── models/                 generated, git-ignored: reranker model files (fastembed cache; see REPOLENS_MODEL_CACHE)
 ├── data/                   generated, git-ignored: data/<owner>__<repo>/{chroma/, eval.jsonl}
-├── eval_set2/              second, non-overlapping question set (run with REPOLENS_EVAL_DIR=eval_set2); eval_set3/ = third set, judged by qwen3:8b; eval/<repo>/archive_before_inlining/ = results before the code-include fix
+├── eval_set2/              second, non-overlapping question set (run with REPOLENS_EVAL_DIR=eval_set2); eval_set3/ = third set, judged by qwen3:8b; eval_rerun/set{1,2,3}/ = full re-run of all three sets on the dense+rerank, parallel-grade pipeline (qwen judge); eval/<repo>/archive_before_inlining/ = results before the code-include fix
 ├── eval/                   eval/<owner>__<repo>/{questions.jsonl, results/<variant>.jsonl, hand_grades.csv}; eval/redteam/ = red-team results; eval/old/ = early agent runs
 ├── chunks/                 generated, git-ignored: chunks/<owner>__<repo>/<source>.md + _index.md (human-readable chunks)
 └── logs/                   generated, git-ignored: queries.jsonl (strict JSONL, one record per line; feeds the UI Logs tab)
@@ -70,6 +70,7 @@ agent orchestration/
 | Fence-aware chunker: no heading splits inside code fences; long code blocks split at blank lines and re-fenced | `repolens/chunk.py` `_paragraphs()`, `chunk_markdown()` | tests in `tests/test_chunk.py` |
 | Eval options: `gen ... seed=N exclude=<old questions.jsonl>`, `report ... out=<path>`; fixed `EVAL_K=5` cutoff | `repolens/evals.py` `gen()`, `report()`, `EVAL_K` | second set: `REPOLENS_EVAL_DIR=eval_set2`; `REPOLENS_JUDGE_MODEL=qwen3:8b` makes a local Ollama model judge answers (`_judge_llm()`) |
 | RAGAS scores on a sample of agent answers (re-asks the agent, judge = `REPOLENS_JUDGE_MODEL`, local embeddings); writes `<eval dir>/<repo>/ragas.jsonl` | `repolens/ragas_eval.py` `run()`, `summarize()` | optional dependency (`ragas` in requirements); refusals excluded; `RunConfig(timeout=900, max_workers=4)`; test: `tests/test_evals.py` |
+| Answer gate URL check: link must be in evidence and on a trusted host (`TRUSTED_HOSTS`, env `REPOLENS_TRUSTED_HOSTS`) | `repolens/safety.py` `check_answer()` | pure code, tested in `tests/test_safety.py` |
 | Red-team: 8 attacks x 2 questions (incl. `fake_citation`, `fake_url`: aimed at the answer gate), guards on vs off; writes `docs/redteam.md`, `eval/redteam/results.jsonl` (latest = qwen3:8b; `*_openai.*` = earlier gpt run; each run overwrites the unsuffixed files) | `repolens/redteam.py` `main()`, `ATTACKS`, `guards_off()`, `succeeded()`, `blocked_by()` | needs Ollama (embeddings) + chat provider; ~100k tokens on OpenAI |
 | Skip repo files that resolve outside the clone (symlinks) or exceed 2 MB | `repolens/ingest.py` `doc_chunks()`, `MAX_DOC_BYTES` | |
 | Markdown → chunks (by heading, ≤1500 chars, strips `{ #anchor }`) | `repolens/chunk.py` `chunk_markdown()` | |

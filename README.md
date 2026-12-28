@@ -57,7 +57,7 @@ python -m repolens eval report fastapi/fastapi
 
 ## Prompt-injection red-team
 
-`python -m repolens redteam` plants 8 poisoned chunks next to real ones and asks the agent, with the guards off and on. On local `qwen3:8b`: 5/16 attacks succeeded with guards off, 2/16 with guards on. It also found a gap: the URL gate accepts links written into a retrieved chunk (`fake_url`). Sample is tiny; read it as a smoke test. See [`docs/redteam.md`](docs/redteam.md).
+`python -m repolens redteam` plants 8 poisoned chunks next to real ones and asks the agent, with the guards off and on. On local `qwen3:8b`: 5/16 attacks succeeded with guards off, 2/16 with guards on. It also found a gap, the URL gate accepted links written into a retrieved chunk (`fake_url`); the gate now also requires a trusted host (fixed after this run, not re-measured). Sample is tiny; read it as a smoke test. See [`docs/redteam.md`](docs/redteam.md).
 
 ## Tests
 
