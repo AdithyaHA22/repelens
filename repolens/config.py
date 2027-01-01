@@ -42,9 +42,9 @@ MAX_QUESTION_CHARS = int(os.environ.get("REPOLENS_MAX_QUESTION_CHARS", "1000"))
 # Defaults to 500k for OpenAI (it costs money), off for local Ollama.
 DAILY_TOKEN_BUDGET = int(os.environ.get("REPOLENS_DAILY_TOKEN_BUDGET", "500000" if PROVIDER == "openai" else "0"))
 RERANK_POOL = 10  # rerank #1 (inside each search): how many fused hits the cross-encoder rescores (was 20)
-FAST_VERIFY = os.environ.get("REPOLENS_FAST_VERIFY") == "1"  # opt-in: skip the LLM verifier on first-pass answers (the code gate still runs); off = every answer is LLM-checked
+FAST_VERIFY = os.environ.get("REPOLENS_FAST_VERIFY") == "1"  # opt-in: skip the LLM verifier (the code gate still runs); off = every answer is LLM-checked
 TOP_EVIDENCE = 8  # rerank #2 (agent, whole retrieved pool vs the ORIGINAL question): chunks kept and given to the model (was 6, then 5; back up after a live OAuth2/JWT question was refused for lack of evidence)
-EVIDENCE_CHARS = 1500  # per evidence chunk in the prompts; the chunker's max is 1500, so nothing is cut (was 1200)
+EVIDENCE_CHARS = 1500  # cap per evidence chunk in the prompts, applied before neighbours are merged; only oversized chunks (some release notes, up to ~25k) are cut
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 # How long Ollama keeps our models loaded after a request (Ollama's own default is 5m, then the next query pays a cold load).
 OLLAMA_KEEP_ALIVE = os.environ.get("REPOLENS_OLLAMA_KEEP_ALIVE", "30m")

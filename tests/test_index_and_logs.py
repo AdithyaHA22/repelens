@@ -35,9 +35,18 @@ def test_search_is_dense_only_and_skips_flagged_chunks(ix):
     assert "0" not in [h["id"] for h in ix.search("zzz unknown", k=3)]
 
 
+def test_grader_cases_only_differ_by_the_gold_doc(ix, monkeypatch):
+    from repolens import evals
+    monkeypatch.setattr(evals, "embed_query", lambda q: [1.0, 0.0])
+    monkeypatch.setattr(evals, "rerank", lambda q, hits, k: hits[:k])
+    cases = evals._grader_cases(ix, "startup?", "docs/tutorial/a.md")
+    assert {arm: [e["source"] for e in ev] for arm, ev in cases.items()} == {
+        "normal": ["docs/tutorial/a.md", "docs/advanced/b.md"], "gold_removed": ["docs/advanced/b.md"]}
+
+
 def test_ask_logs_only_needed_sources_without_url(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "LOG_DIR", tmp_path)
-    agent = lambda q, cfg=None: {"answer": "a", "verified": True, "trace": ["t"], "retries": 1,
+    agent = lambda q, cfg=None: {"answer": "a", "verified": True, "trace": ["t"],
                                  "pool": [{"id": "1"}, {"id": "2"}, {"id": "3"}],  # retrieved, but only 1 and 3 reached the model
                                  "evidence": [{"id": "3", "source": "s3", "title": "t3", "url": "u3", "text": "x", "score": 0.912345},
                                               {"id": "1", "source": "s1", "title": "t1", "url": "u1", "text": "x", "score": 0.4}]}
@@ -51,7 +60,7 @@ def test_ask_logs_only_needed_sources_without_url(tmp_path, monkeypatch):
 
 def test_log_is_strict_jsonl_one_record_per_line(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "LOG_DIR", tmp_path)
-    agent = lambda q, cfg=None: {"answer": "line one\nline two", "verified": True, "trace": ["plan: a"], "retries": 0,
+    agent = lambda q, cfg=None: {"answer": "line one\nline two", "verified": True, "trace": ["plan: a"],
                                  "pool": [], "evidence": [{"id": "1", "source": "s", "title": "t", "score": 0.5}]}
     run.ask("o/r", "first?", agent)
     run.ask("o/r", "second?", agent)

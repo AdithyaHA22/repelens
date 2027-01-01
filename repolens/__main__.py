@@ -30,7 +30,7 @@ def main():
         from .export import export_chunks
         print(f"exported {export_chunks(a[0])} chunks to chunks/")
     else:
-        print("usage: python -m repolens ingest <owner/repo> [issue_limit] | export <owner/repo> | eval gen|run|report|calibrate|agreement <owner/repo> [opts] | redteam [runs_per_attack] | ask <owner/repo> \"question\"")
+        print("usage: python -m repolens ingest <owner/repo> [issue_limit] | export <owner/repo> | eval gen|run|report|grader|calibrate|agreement <owner/repo> [opts] | redteam [runs_per_attack] | ask <owner/repo> \"question\"")
 
 
 main()

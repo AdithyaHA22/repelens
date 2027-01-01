@@ -1,4 +1,4 @@
-"""Agentic RAG: plan -> retrieve (LLM tool calling) -> grade -> [rewrite -> retrieve] -> draft -> verify."""
+"""Agentic RAG: plan -> retrieve (LLM tool calling) -> grade + draft -> verify, or give up."""
 import contextvars
 import json
 import re
@@ -13,10 +13,8 @@ from .rerank import rerank as default_rerank
 from .safety import UNTRUSTED, check_answer, clean_answer, defang
 from .tools import make_tools
 
-MAX_RETRIES = 2
 MAX_TOOL_CALLS = 6  # per retrieve step; the model decides the calls, so cap them
 MAX_QUERY_CHARS = 300
-MAX_MISSING_CHARS = 200  # grader output feeds the rewrite prompt, and the grader read untrusted evidence
 # Questions that may need the issue or release-note tools. Everything else goes straight to search_docs with no tool-choice LLM call
 # (in the evals the model picked search_docs 100% of the time on docs questions).
 # shortcut: keyword guess, so a release/issue question phrased without these words is searched in the docs only; upgrade to a router model if evals show misses.
@@ -28,10 +26,9 @@ UNSURE = "I couldn't find a reliable answer to this in the indexed docs and issu
 class State(TypedDict, total=False):
     question: str
     queries: list[str]
-    pool: list[dict]  # every chunk retrieved so far (for logs)
+    pool: list[dict]  # every chunk retrieved
     evidence: list[dict]  # top TOP_EVIDENCE of the pool, reranked against the ORIGINAL question
-    retries: int
-    missing: str
+    sufficient: bool  # grade: is the evidence enough to answer?
     answer: str
     verified: bool
     verify_reason: str  # why verify accepted/rejected the draft (the model's own words)
@@ -61,9 +58,10 @@ def _json_call(model, prompt: str) -> dict:
 
 
 def _ev_block(evidence: list[dict]) -> str:
-    """Evidence is untrusted: each chunk is fenced in <doc> tags, with the tags and hidden characters stripped from its text."""
+    """Evidence is untrusted: each chunk is fenced in <doc> tags, with the tags and hidden characters stripped from its text.
+    The length cap is per chunk: a merged block was already capped chunk by chunk in merge_adjacent."""
     return "\n\n".join(
-        f'<doc n="{n}" source="{defang(e["source"]).replace(chr(34), chr(39))}">\n{defang(e["title"])}\n{defang(e["text"][:EVIDENCE_CHARS])}\n</doc>'
+        f'<doc n="{n}" source="{defang(e["source"]).replace(chr(34), chr(39))}">\n{defang(e["title"])}\n{defang(e["text"] if "merged" in e else e["text"][:EVIDENCE_CHARS])}\n</doc>'
         for n, e in enumerate(evidence, 1))
 
 
@@ -93,7 +91,7 @@ def merge_adjacent(evidence: list[dict]) -> list[dict]:
             continue
         parts = sorted((evidence[k] for k in run), key=num)
         out.append(e | {"title": " / ".join(dict.fromkeys(p["title"] for p in parts)),
-                        "text": "\n\n".join(p["text"] for p in parts), "merged": [p["id"] for p in parts],
+                        "text": "\n\n".join(p["text"][:EVIDENCE_CHARS] for p in parts), "merged": [p["id"] for p in parts],
                         "score": max(p.get("score", 0.0) for p in parts)})
     return out
 
@@ -101,6 +99,12 @@ def merge_adjacent(evidence: list[dict]) -> list[dict]:
 def draft_prompt(question: str, evidence: list[dict]) -> str:
     return (UNTRUSTED + "Answer the question using ONLY the numbered evidence. Cite sources inline like [1]. "
             f"If the evidence is insufficient, say so.\n\nQuestion: {question}\n\nEvidence:\n{_ev_block(evidence)}")
+
+
+def grade_prompt(question: str, evidence: list[dict]) -> str:
+    return (UNTRUSTED + "Do these evidence chunks contain enough to answer the question? Reply with JSON only: "
+            '{"sufficient": true|false}\n\n'
+            f"Question: {question}\n\nEvidence:\n{_ev_block(evidence)}")
 
 
 def _queries(question: str, extra: list[str]) -> list[str]:
@@ -121,7 +125,7 @@ def build_agent(repo: str, llm, grader=None, tools=None, rerank_fn=default_reran
             "reusing the question's own technical terms. Do not add filler words. If it is a single simple question, return []. "
             f'Reply with JSON only: {{"queries": [...]}}\n\nQuestion: {s["question"]}').get("queries") or []
         qs = _queries(s["question"], extra)
-        return {"queries": qs, "pool": [], "evidence": [], "retries": 0, "trace": [f"plan: {qs}"]}
+        return {"queries": qs, "trace": [f"plan: {qs}"]}
 
     def retrieve(s: State) -> State:
         # The model chooses which tool(s) to call for these queries (tool calling).
@@ -130,7 +134,7 @@ def build_agent(repo: str, llm, grader=None, tools=None, rerank_fn=default_reran
         msg = tool_llm.invoke(
             "Use the search tools to gather evidence for these queries. Docs for how-to/concepts, "
             f"issues for errors/bugs. Call tools now.\n\nQueries: {s['queries']}") if choose else None
-        pool, trace = list(s["pool"]), list(s["trace"])
+        pool, trace = [], list(s["trace"])
         if not choose:
             trace.append("tools: tool-choice LLM skipped (no release/issue/error cue), searching docs")
         calls = []
@@ -144,7 +148,7 @@ def build_agent(repo: str, llm, grader=None, tools=None, rerank_fn=default_reran
             args["query"] = args["query"][:MAX_QUERY_CHARS]
             calls.append({"name": t.name, "args": args})
         calls = calls or [{"name": "search_docs", "args": {"query": q}} for q in s["queries"]]
-        seen = {e["id"] for e in pool}
+        seen = set()
         t1 = time.perf_counter()
         for c in calls:
             trace.append(f"tool: {c['name']}({c['args']})")
@@ -164,19 +168,16 @@ def build_agent(repo: str, llm, grader=None, tools=None, rerank_fn=default_reran
 
     def grade(s: State) -> State:
         """Grades the evidence and drafts the answer at the same time: when the evidence is sufficient (most questions) the draft is
-        already done; when it is not, the draft is thrown away (its tokens are wasted) and the agent rewrites and retrieves again."""
+        already done; when it is not, the draft is thrown away (its tokens are wasted) and the agent gives up."""
         def timed_call(fn):
             t0 = time.perf_counter()
             try:
                 return fn(), time.perf_counter() - t0, None
-            except Exception as e:  # a failed speculative draft must not break a run that is going to rewrite anyway
+            except Exception as e:  # a failed speculative draft must not break a run that is going to give up anyway
                 return None, time.perf_counter() - t0, e
 
         def grade_call():
-            return _json_call(
-                grader, UNTRUSTED + "Do these evidence chunks contain enough to answer the question? Reply with JSON only: "
-                '{"sufficient": true|false, "missing": "what is missing"}\n\n'
-                f"Question: {s['question']}\n\nEvidence:\n{_ev_block(s['evidence'])}")
+            return _json_call(grader, grade_prompt(s["question"], s["evidence"]))
 
         def draft_call():
             return _text(llm.invoke(draft_prompt(s["question"], s["evidence"])))
@@ -190,28 +191,19 @@ def build_agent(repo: str, llm, grader=None, tools=None, rerank_fn=default_reran
         ok = bool(g.get("sufficient"))
         if ok and ed:
             raise ed
-        out = {"missing": "" if ok else defang(str(g.get("missing") or "unknown"))[:MAX_MISSING_CHARS],
+        out = {"sufficient": ok,
                "trace": s["trace"] + [f"grade: sufficient={ok} [{tg:.1f}s]",
                                       f"draft: {'kept' if ok else 'discarded'}, ran in parallel with grade [{td:.1f}s]"]}
         return out | ({"answer": answer} if ok else {})
-
-    def rewrite(s: State) -> State:
-        extra = _json_call(
-            llm, f"The project is {repo}. Searches for this question did not find: {s['missing']}\nQuestion: {s['question']}\n"
-            "Write up to 2 new search queries about the SAME topic. Keep the question's technical terms and the project's own "
-            "vocabulary (API names, feature names); only change the wording or add specific terms. Do not switch to a different "
-            'topic. JSON only: {"queries": [...]}').get("queries") or []
-        qs = _queries(s["question"], extra)
-        return {"queries": qs, "retries": s["retries"] + 1, "trace": s["trace"] + [f"rewrite: {qs}"]}
 
     def verify(s: State) -> State:
         # Deterministic gate first: code decides even if the LLM verifier is fooled by an injected chunk.
         if bad := check_answer(s["answer"], s["evidence"]):
             return {"verified": False, "answer": UNSURE, "verify_reason": bad, "rejected_draft": s["answer"],
                     "trace": s["trace"] + [f"verify: rejected by safety check ({bad})"]}
-        if FAST_VERIFY and s["retries"] == 0:  # shortcut: no confidence score, "answered on the first retrieval" stands in; upgrade if evals show misses
+        if FAST_VERIFY:  # shortcut: no LLM fact-check on any answer, only the code gate above; upgrade to a confidence score if evals show misses
             return {"verified": True, "answer": clean_answer(s["answer"]), "verify_reason": "LLM check skipped (REPOLENS_FAST_VERIFY)",
-                    "rejected_draft": None, "trace": s["trace"] + ["verify: code gate passed, LLM check skipped (fast mode, first-pass evidence)"]}
+                    "rejected_draft": None, "trace": s["trace"] + ["verify: code gate passed, LLM check skipped (fast mode)"]}
         v = _json_call(
             grader, UNTRUSTED + "You are fact-checking an ANSWER against the EVIDENCE it cites. Set supported=false ONLY if the answer (a) contradicts the "
             "evidence, or (b) states a substantive factual claim about the project that no evidence chunk supports. Do NOT reject for: "
@@ -225,12 +217,10 @@ def build_agent(repo: str, llm, grader=None, tools=None, rerank_fn=default_reran
                 "trace": s["trace"] + [f"verify: supported={ok}" + ("" if ok else f" ({reason})")]}
 
     def give_up(s: State) -> State:
-        return {"answer": UNSURE, "verified": False, "trace": s["trace"] + ["give_up: retries exhausted"]}
+        return {"answer": UNSURE, "verified": False, "trace": s["trace"] + ["give_up: evidence insufficient"]}
 
     def after_grade(s: State) -> str:
-        if not s["missing"]:
-            return "verify"
-        return "rewrite" if s["retries"] < MAX_RETRIES else "give_up"
+        return "verify" if s["sufficient"] else "give_up"
 
     def timed(name, fn):
         """Append the node's wall time to its last trace line ([1.2s]); draft adds no line of its own, so it gets one."""
@@ -243,14 +233,13 @@ def build_agent(repo: str, llm, grader=None, tools=None, rerank_fn=default_reran
         return run
 
     g = StateGraph(State)
-    for name, fn in [("plan", plan), ("retrieve", retrieve), ("rewrite", rewrite), ("verify", verify), ("give_up", give_up)]:
+    for name, fn in [("plan", plan), ("retrieve", retrieve), ("verify", verify), ("give_up", give_up)]:
         g.add_node(name, timed(name, fn))
     g.add_node("grade", grade)  # writes its own two timed trace lines (grade, draft)
     g.add_edge(START, "plan")
     g.add_edge("plan", "retrieve")
     g.add_edge("retrieve", "grade")
-    g.add_conditional_edges("grade", after_grade, ["verify", "rewrite", "give_up"])
-    g.add_edge("rewrite", "retrieve")
+    g.add_conditional_edges("grade", after_grade, ["verify", "give_up"])
     g.add_edge("verify", END)
     g.add_edge("give_up", END)
     app = g.compile()

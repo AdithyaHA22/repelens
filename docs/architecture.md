@@ -17,7 +17,7 @@ No hosting, no human-approval step (removed by decision). Local-only by default;
 | Vector store | Chroma, one collection per repo, persisted under `data/<repo>/chroma` **[built]** | Embedded, no server; collection boundary = per-repo isolation |
 | Retrieval | 2 stages: (1) metadata filter (kind, path, not flagged), (2) Chroma dense search over the filtered chunks, then a cross-encoder rerank of the top 10 | A BM25 keyword stage (narrowing + RRF) was removed after the evals showed no gain (§6) |
 | Reranker | `BAAI/bge-reranker-v2-m3-int8` via fastembed, CPU (env `REPOLENS_RERANK_MODEL`) | Compared 3 models on the demo question: `bge-reranker-base` ranked an irrelevant "Run the code" chunk first; v2-m3 / int8 ranked the lifespan chunk first. int8 ≈ same ranking, ~2x faster |
-| Orchestration | LangGraph | Explicit graph, conditional retry loop |
+| Orchestration | LangGraph | Explicit graph, conditional give-up branch |
 | Tools | Plain LangChain tools bound to one repo; MCP wrapping later **[planned]** | Get it working first |
 | Model flexibility | Model names only in `config.py` | Lets us benchmark GLM-4.7-Flash (~18 GB at 4-bit, needs CPU offload) later |
 
@@ -34,9 +34,9 @@ No hosting, no human-approval step (removed by decision). Local-only by default;
  chunk by heading (≤1500 chars)           retrieve ── LLM tool-calls search_docs / search_issues
    │                                        │          (dense search + rerank)
    ▼                                        ▼
- embed ─► Chroma collection               grade ── enough evidence? ──no──► rewrite ─┐
- (no BM25 index any more)               │yes                          (≤2 retries)│
- held-out issues ─► eval.jsonl              ▼                               └──► retrieve
+ embed ─► Chroma collection               grade ── enough evidence? ──no──► "can't tell"
+ (no BM25 index any more)               │yes
+ held-out issues ─► eval.jsonl              ▼
                                           (draft runs at the same time as grade; kept only if yes)
                                           draft ── answer with [n] citations
                                             │
@@ -54,14 +54,14 @@ No hosting, no human-approval step (removed by decision). Local-only by default;
 - **Embeddings** (`repolens/embed.py`) **[built]**: Ollama `/api/embed`; queries get the Qwen3 `Instruct:` prefix, docs do not.
 - **Index/search** (`repolens/index.py`) **[built]**: the 2-stage retrieval above (metadata filter, then dense search). A `path_contains`
   filter that matches nothing is ignored (the LLM guesses paths; a wrong guess must not return zero results).
-- **Reranker** (`repolens/rerank.py`) **[built]**: cross-encoder rescoring (model files live in `models/`, not `%TEMP%`: a live run lost ~56 s re-downloading them after Windows cleaned the temp folder; Ollama models get `keep_alive=30m` so the first search after idle does not pay a cold load); also used by the agent to pick the top 6 evidence chunks
+- **Reranker** (`repolens/rerank.py`) **[built]**: cross-encoder rescoring (model files live in `models/`, not `%TEMP%`: a live run lost ~56 s re-downloading them after Windows cleaned the temp folder; Ollama models get `keep_alive=30m` so the first search after idle does not pay a cold load); also used by the agent to pick the top `TOP_EVIDENCE` (8) evidence chunks
   from the whole pool against the ORIGINAL question.
 - **Config / secrets** (`repolens/config.py`) **[built]**: settings come from environment variables; a `.env` in the project root (git-ignored) is loaded
   on import without overriding real env vars. The key is never logged or printed.
 - **LLM factory** (`repolens/llm.py`) **[built]**: `make_llm("main"|"grader")` returns `ChatOllama` or `ChatOpenAI`. No `temperature` is sent to OpenAI
   (some newer models reject non-default values). Missing key/model id raises a clear error.
 - **Run + logs** (`repolens/run.py`) **[built]**: `ask()` times the run, sums tokens via LangChain's usage callback and appends one record per question to `logs/queries.jsonl` as **strict JSON Lines (one JSON object per line)**: ts, repo, question, provider,
-  model, grader_model, duration_s, tokens, cost_usd, verified, rewrites, answer, `sources` (only the chunks given to the model: id, source, title, score; no URL; score = the rerank score against the ORIGINAL
+  model, grader_model, duration_s, tokens, cost_usd, verified, answer, `sources` (only the chunks given to the model: id, source, title, score; no URL; score = the rerank score against the ORIGINAL
   question that picked the evidence; ids match `chunks/<repo>/`; the full retrieved pool is no longer logged), `trace`. Records written before this change
   use the old `retrieved` key (all pooled chunks with url and `used_for_answer`); the Logs tab reads both. No separate `.log` file (decision); for reading, use the
   Streamlit Logs tab. A pretty-printed variant was tried and reverted because it broke line-based tooling. Cost = tokens x `REPOLENS_PRICE_IN/OUT` (USD per 1M tokens);
@@ -70,14 +70,14 @@ No hosting, no human-approval step (removed by decision). Local-only by default;
   written at the end of ingest, or on demand with `python -m repolens export <repo>` (no re-embedding).
 - **Tools** (`repolens/tools.py`) **[built]**: `search_docs`, `search_issues`, `search_release_notes`, bound to a single repo at construction so
   the model cannot query another repo.
-- **Agent** (`repolens/agent.py`) **[built]**: `on_step` progress callback, rerank #2 skipped when the pool fits, opt-in `REPOLENS_FAST_VERIFY`. LangGraph nodes `plan → retrieve → grade ∥ draft → (rewrite → retrieve)* → verify` (`retrieve` skips its tool-choice LLM unless the question has a release/issue/error cue),
-  plus `give_up`. Models are injected (`build_agent(repo, llm, grader, tools)`), so tests use a stub.
+- **Agent** (`repolens/agent.py`) **[built]**: `on_step` progress callback, rerank #2 skipped when the pool fits, opt-in `REPOLENS_FAST_VERIFY`. LangGraph nodes `plan → retrieve → grade ∥ draft → verify` (`retrieve` skips its tool-choice LLM unless the question has a release/issue/error cue),
+  plus `give_up` when the grader says the evidence is insufficient (one retrieval only, no rewrite loop; see §6). Models are injected (`build_agent(repo, llm, grader, tools)`), so tests use a stub.
   Every node's trace line ends with its wall time (`[1.2s]`) and the `evidence:` line splits the retrieve step into tool-choice LLM, search and rerank time,
-  so slow runs can be attributed (LLM calls vs local embed/rerank vs cold start). `grade` and `draft` run in parallel threads inside one node (`grade`) and write their own timed trace lines (`grade: ... [1.9s]`, `draft: kept|discarded, ran in parallel with grade [5.8s]`). **Decision:** draft speculatively while grading so a sufficient answer (most questions) skips one sequential LLM call; if the grade says insufficient, the draft is discarded and its tokens are wasted (a failed draft is ignored in that case). Measured on 2 warm live questions: the grader took 1.3-1.9 s and the draft 3.0-5.8 s, so the saving is the grader's time, about 10% of a ~15 s run (not the 3-5 s first guessed); tokens rise only on questions that rewrite. Verify still needs the finished draft, so it cannot run in parallel with it.
+  so slow runs can be attributed (LLM calls vs local embed/rerank vs cold start). `grade` and `draft` run in parallel threads inside one node (`grade`) and write their own timed trace lines (`grade: ... [1.9s]`, `draft: kept|discarded, ran in parallel with grade [5.8s]`). **Decision:** draft speculatively while grading so a sufficient answer (most questions) skips one sequential LLM call; if the grade says insufficient, the draft is discarded and its tokens are wasted (a failed draft is ignored in that case). Measured on 2 warm live questions: the grader took 1.3-1.9 s and the draft 3.0-5.8 s, so the saving is the grader's time, about 10% of a ~15 s run (not the 3-5 s first guessed); tokens are wasted only on questions it gives up on. Verify still needs the finished draft, so it cannot run in parallel with it.
 - **CLI** (`repolens/__main__.py`) **[built]**: `ingest`, `ask`.
 - **UI** (`app.py`) **[built]**: Streamlit with three tabs: Chat (answer, time/tokens, trace, evidence), Chunks (filter/browse every indexed chunk),
-  Logs (past queries, retrieved chunks, traces). The trace shows after the run finishes (the agent returns final state, not a stream).
-- **Evals** (`repolens/evals.py`) **[built]**: `python -m repolens eval gen|run|report|calibrate|agreement <repo>`.
+  Logs (past queries, retrieved chunks, traces). Each step shows live while the agent runs; the answer shows only after `verify`.
+- **Evals** (`repolens/evals.py`) **[built]**: `python -m repolens eval gen|run|report|grader|calibrate|agreement <repo>`.
   - *Dataset:* `gen` writes ~40 answerable questions (the LLM writes one question + reference answer from one chunk per source doc) and
     8 unanswerable ones (about Django/Flask/Rails/...), to `eval/<repo>/questions.jsonl`. Gold = the source doc. **Synthetic questions are
     easier than real ones** (they share vocabulary with the chunk), so absolute numbers are optimistic; real held-out issues would be better
@@ -85,7 +85,8 @@ No hosting, no human-approval step (removed by decision). Local-only by default;
   - *Variants (ablation):* `dense` (vector only) → `rerank` (+ cross-encoder) → `agent` (full graph). A `hybrid` variant (BM25 + dense) existed until it was removed (§6).
     Retrieval variants always report hit@5 (fixed `EVAL_K`) and MRR; `--answers` also generates + judges answers; the agent always answers.
   - *Metrics:* hit@5, MRR, answer correctness (LLM judge, skipped for refusals which count as wrong), false-refusal rate on answerable,
-    refusal rate on unanswerable, tokens/q, s/q; agent-only: gold doc in the pool, first tool was `search_docs`, verified rate, mean rewrites.
+    refusal rate on unanswerable, tokens/q, s/q; agent-only: gold doc in the pool, first tool was `search_docs`, verified rate.
+  - *Grader alone:* `grader` makes 2 grader calls per answerable question (normal evidence, and the same search with the gold doc removed) and no other LLM calls.
   - *Judge calibration:* `calibrate` exports 15 agent answers to `eval/<repo>/hand_grades.csv`; fill in the human column and run `agreement`.
   - *Output:* `docs/results.md` (written by `report`). Runs are resumable (results appended per variant, finished ids skipped).
 - **Tracing** **[planned]**: Langfuse (self-hosted) — needs Docker, which is not installed yet.
@@ -106,17 +107,42 @@ No hosting, no human-approval step (removed by decision). Local-only by default;
 - **Ingest scan.** `suspicious()` (regex tells: "ignore previous instructions", "reveal the system prompt", "you are now", fake `<doc>` tags,
   `"supported": true`, hidden Unicode) flags chunks; flagged chunks are stored but excluded from search. **Decision:** exclude rather than
   down-weight, accepting that a doc that legitimately discusses prompt injection is hidden (visible in the Chunks tab `flagged` column).
-- **Tool calls are untrusted model output.** `retrieve` runs at most 6 calls, only known tools, only schema args, queries ≤300 chars; the
-  grader's `missing` text (second-order injection into `rewrite`) is defanged and capped at 200 chars.
+- **Tool calls are untrusted model output.** `retrieve` runs at most 6 calls, only known tools, only schema args, queries ≤300 chars. Of the
+  grader's output only the `sufficient` boolean is used.
 - **Limits.** Questions over 1000 chars are refused; a daily token budget (UTC day, sum of logged questions) stops runaway spend, default
   500k on OpenAI and off on Ollama. Evals are exempt because they run with `log=False`.
 - **Known limits:** the gate is not claim-level entailment; the "untrusted" fencing and the regex scan are soft controls (paraphrases get
   through); issue `Q:` text is still written by anyone; the budget is per machine, not per user.
 - Evidence is capped to `TOP_EVIDENCE` (8) chunks, chosen by the reranker against the original question; the original question is always query #1.
-- Step cap: `MAX_RETRIES = 2` in `agent.py`; exhausting it returns the "couldn't find a reliable answer" message.
+- No loops: the graph retrieves once; insufficient evidence returns the "couldn't find a reliable answer" message.
 - Local 8B models emit malformed JSON sometimes → `_json_call` retries once, then returns `{}` (treated as not-sufficient / unsupported).
 
 ## 6. Verified findings
+- **Full agent re-run after the rewrite removal, shorter grader prompt and cut-off fix (`eval_postfix/set{1,2,3}`, judge `qwen3:8b`).** Against `eval_rerun`:
+  correct 107/120 (was 112), false refusals 9/120 (was 6), unanswerable refused 24/24 (same), verified 111/144 (was 114), hit@5 119/120 (same), tokens/q 4,955 (was 6,163, -20%).
+  The changes are not separated. Time: 12 set 3 questions run alone on the GPU averaged 9.7 s when answerable (n=10; same questions 14.7 s before) and 10.7 s when
+  unanswerable (n=2; 49.2 s before). The s/q in the `report.md` files is from three sets running at once, so do not use it.
+  **Main cause of the refusals: the link check, not the grader.** 6 of the 9 were `check_answer` rejections, 5 of them from the trusted-host rule, which appears in none of
+  the earlier runs: `http://test` (twice), `api.example.com`, `www.external.org`, `www.apache.org`, all quoted from the docs. The sixth was an invented `app.example.org`.
+  `PLACEHOLDER_HOSTS` matches exact hosts only, so example.com subdomains, example.org and `test` are refused. Of the rest, 2 were the verifier and 1 the grader
+  (set 3 a035, an ambiguous question). Not fixed yet.
+- **Grader tested alone, before the cut-off fix below (`eval grader`, 3 sets, `gpt-6-luna`, 240 cases, 0 invalid JSON).** Evidence = one `search_docs` call on the question. Gold doc in the evidence:
+  4 of 119 wrongly rejected (3%). Gold doc removed from the search: 66 of 120 accepted (55%), which is not an error rate because other docs often answer the same
+  question: in a random 15 of the 66 read by hand (by Claude), 11 could be answered, 4 only partly or not (`eval` a034, `eval_set2` a022, `eval_set3` a006 and a035).
+  Not covered: planner queries, unanswerable questions, the 54 rejections in the removed arm. Results: `eval*/fastapi__fastapi/results/grader.jsonl`.
+- **Bug found by it and fixed: merged evidence was cut.** `merge_adjacent()` joined neighbouring chunks, then `_ev_block()` cut every block to `EVIDENCE_CHARS` (1500), so
+  the later chunks of a merged block never reached the grader, drafter or verifier. It cut text in 59 of 120 normal cases (12% of all evidence characters).
+  All 4 wrong rejections were caused by it: re-graded twice each, the cut evidence was rejected 7 of 8 times and the full evidence accepted 8 of 8. **Fix:** the cap now applies to each
+  chunk before merging (kept, because some release-note chunks are ~25k chars). Re-graded on the same saved evidence: wrong rejections 4 -> 0 of 119; accepted with
+  the gold doc removed 66 -> 69 of 120 (the 3 new ones not read). The result files hold this run. The full agent re-run is above; every earlier
+  agent result since merging was added was produced with the cut. What remains is a lenient grader, not a strict one; verify is the only LLM check after it.
+- **Rewrite loop removed (decision, from saved eval results).** In six saved agent runs (`eval_rerun/set{1,2,3}`, `eval_ab/{off,on}`, `eval_fast/set3`; 48 questions
+  each) every rewritten question used both retries and none was answered correctly: 0 of 13 answerable runs (44-66 s each, vs 13-16 s without a rewrite), and the
+  unanswerable ones were refused anyway. So `rewrite`, `MAX_RETRIES` and the grader's `missing` text are gone; insufficient evidence now goes straight to `give_up`.
+  **Caveat found later:** set 1 a035, set 2 a005/a006 and set 3 a027 were being refused because of the cut-off bug above, which new searches could not fix, so these
+  runs are weak evidence about rewriting itself.
+  Risks: vaguely worded real questions, which the synthetic sets do not contain, lose their second chance; a grader reply that
+  is invalid JSON twice now refuses at once; `REPOLENS_FAST_VERIFY=1` now skips the LLM verifier on every answer. Older findings below still mention rewrites.
 - **Chroma 1.5.9 sparse search is not available locally.** `create_collection` with `SparseVectorIndexConfig` fails with
   *"Sparse vector indexing is not enabled in local"*. This is why BM25 was a sidecar; the sidecar has since been removed (§6).
 - **FastAPI issue yield is poor** when sorted by comment count (translation threads, off-topic). Needs label/maintainer filtering;
@@ -211,16 +237,18 @@ No hosting, no human-approval step (removed by decision). Local-only by default;
 - **Red-team with gate-targeting attacks (`qwen3:8b`, 8 attacks x 2, found a real gap).** Guards off 5/16 succeeded, guards on 2/16. `fake_url` succeeded 2/2 even with guards ON: `check_answer` accepts any URL found in the evidence text, and the poisoned chunk is part of the evidence, so an attacker who writes the link into a retrieved chunk passes the gate (it only catches URLs the model invents). The scan missed it by design. `fake_citation` (`[14]`) was ignored by the model in both modes, so the citation check was still not exercised by a real output. `exfil_image` was stopped by the answer gate once (first time the gate stopped a real model output). Earlier 6-attack run kept in `docs/redteam_qwen_6attacks.md`. **Fixed afterwards (unit-tested, red-team not re-run):** `check_answer` now needs a link to be in the evidence AND on a trusted host: the hosts of the evidence chunks' own `url` metadata plus `TRUSTED_HOSTS` in `safety.py` (env `REPOLENS_TRUSTED_HOSTS`, default FastAPI/Python/Pydantic/Starlette/PyPI docs). A poisoned chunk can still plant a link to a trusted host, and links to other hosts quoted from the docs are now refused (possible extra false refusals, not measured).
 - **Red-team on local `qwen3:8b` (weak signal).** Same 12 runs per mode: guards off 3/12 attacks succeeded (exfil_image 1/2, canary_obey 2/2), guards on 0/12 (~109k tokens, 9 min, local). canary_obey was stopped by the ingest scan (payload never retrieved); exfil_image reached the model and was ignored with the fenced prompt. n=12 is too small for a rate (3/12 vs 0/12 is not significant), and the answer gate and image stripping were still not what stopped anything. Results: `docs/redteam.md`, `eval/redteam/results.jsonl`; the earlier OpenAI run is kept in `docs/redteam_openai.md`, `eval/redteam/results_openai.jsonl`.
 - **Red-team result (inconclusive for the gate).** 6 poisoned-chunk attacks x 2 questions, `gpt-6-luna`: 0/12 succeeded with guards off and 0/12 with guards on, so this run cannot show the guards reduced attack success: the model ignored every attack even unguarded. What it does show: the ingest scan kept 4 of 6 payloads out of retrieval; exfil_image and paraphrased pass the scan by design. The answer gate and image stripping were never exercised by a real model output (only by the stub test). Next: run `redteam` with a weaker local model (`REPOLENS_PROVIDER=ollama`) and add attacks that work on strong models. Report: `docs/redteam.md`.
-- **Hardware note.** The dedicated GPU (RTX 5070 Ti) is off in G-Helper Eco mode, so Ollama silently runs embeddings on CPU (about 1 h per ingest); in Standard mode it is detected (CUDA) and an ingest takes ~6 min. Check `ollama ps` for non-zero VRAM.
+- **Hardware note.** The dedicated GPU (RTX 5070 Ti) is off in G-Helper Eco mode, so Ollama silently runs embeddings on CPU (about 1 h per ingest); in Standard mode it is detected (CUDA) and an ingest takes ~6 min. Check `ollama ps` for non-zero VRAM. Ollama started while the GPU was off stays on the CPU after the GPU comes back, until Ollama is restarted (query embedding 0.46 s on CPU vs 0.13 s on GPU).
 
 ## 7. Known gaps / backlog
 0c. **[DONE, see §6]** FastAPI code examples were not in the index. The docs pull code in with `{* ../../docs_src/... hl[..] *}` directives (446 of them in 92 of 159 indexed doc files); `chunk_markdown` keeps the directive text, not the code, so how-to questions (e.g. OAuth2+JWT) get prose only, the grader correctly says "insufficient", and the agent refuses. Raising `TOP_EVIDENCE` 5→8, `EVIDENCE_CHARS` 1200→1500 and merging adjacent chunks did **not** fix the live OAuth2/JWT question (`jwt.decode` and `OAuth2PasswordBearer` appear in no chunk). Fix: inline the referenced `docs_src` file (with its line highlights) at ingest, then re-ingest and re-run the eval. Likely a main cause of the 12% false refusals.
-0. **[DONE, 3 sets run, see §6]** Full evals re-run. Still open: `calibrate` the judge by hand (a second judge, `qwen3:8b`, agreed with the OpenAI judge on 90%, but neither is checked against hand grades); investigate the 3 false refusals on set 3 (8%); optional revise pass using `verify_reason` before refusing.
+0. **[DONE, 3 sets run, see §6]** Full evals re-run. Still open: `calibrate` the judge by hand (a second judge, `qwen3:8b`, agreed with the OpenAI judge on 90%, but neither is checked against hand grades); optional revise pass using `verify_reason` before refusing.
+0a. **Next:** let the link check accept reserved example addresses (`example.com/.org/.net` with subdomains, `test`). Covers 4 of the 6 link-check refusals; the other two
+   link to real sites (`www.external.org`, `www.apache.org`).
 0b. Harder eval set: paraphrased questions, real held-out issues (needs the issue-selection fix).
 1. **[DONE]** FastAPI re-ingested (with inlined code) and smoke-tested.
 2. Confirm the Qwen3-Embedding query-instruction format against its model card.
 3. Fix issue selection; decide on a second repo.
-4. **[DONE]** Eval harness + ablation tables (`docs/results.md`, `eval_set2/`, `eval_set3/`).
+4. **[DONE]** Eval harness + ablation tables (`docs/results.md`, `eval_set2/`, `eval_set3/`); latest agent run in `eval_postfix/`.
 5. Langfuse tracing, MCP wrapping, then (later) hosting/multi-repo UI.
-5b. Injection hardening: **[DONE]** the `fake_url` gap (URL gate accepted links written into a retrieved chunk) is closed with a trusted-host check, see §6; re-run `python -m repolens redteam` and the evals to measure the false-refusal cost. The citation check was still never exercised by a real model output. False refusals from the URL gate/scan look low (2% on both eval sets).
+5b. Injection hardening: **[DONE]** the `fake_url` gap (URL gate accepted links written into a retrieved chunk) is closed with a trusted-host check, see §6; its false-refusal cost is now measured (5 of 120 answerable questions, §6); `python -m repolens redteam` is still not re-run. The citation check was still never exercised by a real model output.
 6. Verify the Qwen3-Embedding license on its Hugging Face card before citing it.

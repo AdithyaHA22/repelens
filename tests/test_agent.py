@@ -8,55 +8,54 @@ from repolens.agent import UNSURE, build_agent
 
 class FakeLLM:
     """Scripted chat model: replies are picked by prompt keyword."""
-    def __init__(self, sufficient_after: int, supported: bool = True):
-        self.searches, self.sufficient_after, self.supported = 0, sufficient_after, supported
+    def __init__(self, sufficient: bool = True, supported: bool = True):
+        self.sufficient, self.supported = sufficient, supported
 
     def bind_tools(self, tools):
         return self
 
     def invoke(self, prompt):
         r = lambda c, calls=None: SimpleNamespace(content=c, tool_calls=calls or [])
-        if "extra search queries" in prompt or "new search queries" in prompt:
+        if "extra search queries" in prompt:
             return r(json.dumps({"queries": ["q"]}))
         if "Call tools now" in prompt:
-            self.searches += 1
-            return r("", [{"name": "search_docs", "args": {"query": "q", "n": self.searches}}])
+            return r("", [{"name": "search_docs", "args": {"query": "q"}}])
         if "enough to answer" in prompt:
-            return r(json.dumps({"sufficient": self.searches >= self.sufficient_after, "missing": "x"}))
+            return r(json.dumps({"sufficient": self.sufficient}))
         if "Answer the question" in prompt:
             return r("Use lifespan [1].")
         return r(json.dumps({"supported": self.supported, "reason": "" if self.supported else "claim [1] not in evidence"}))
 
 
 @tool
-def search_docs(query: str, n: int = 0) -> list[dict]:
+def search_docs(query: str) -> list[dict]:
     """fake"""
-    return [{"id": n, "source": "s", "title": "t", "url": "u", "text": "lifespan docs"}]
+    return [{"id": 0, "source": "s", "title": "t", "url": "u", "text": "lifespan docs"}]
 
 
 def run(llm):
     return build_agent("x/y", llm, tools=[search_docs], rerank_fn=lambda q, hits, k: hits[:k])("how do I fix a startup error?")
 
 
-def test_rewrites_until_sufficient_then_answers():
-    out = run(FakeLLM(sufficient_after=2))
+def test_sufficient_evidence_is_answered():
+    out = run(FakeLLM())
     assert out["verified"] and out["answer"] == "Use lifespan [1]."
-    assert out["retries"] == 1 and len(out["pool"]) == 2
 
 
-def test_gives_up_when_never_sufficient():
-    out = run(FakeLLM(sufficient_after=99))
-    assert out["answer"] == UNSURE and out["retries"] == 2
+def test_gives_up_after_one_search_when_evidence_is_insufficient():
+    out = run(FakeLLM(sufficient=False))
+    assert out["answer"] == UNSURE and not out["verified"]
+    assert sum(t.startswith("evidence:") for t in out["trace"]) == 1 and out["trace"][-1].startswith("give_up")
 
 
 def test_unsupported_answer_is_replaced_and_the_draft_and_reason_are_kept():
-    out = run(FakeLLM(sufficient_after=1, supported=False))
+    out = run(FakeLLM(supported=False))
     assert out["answer"] == UNSURE and out["rejected_draft"] == "Use lifespan [1]." and out["verify_reason"] == "claim [1] not in evidence"
     assert "claim [1] not in evidence" in out["trace"][-1]
 
 
 def test_accepted_answer_has_no_rejected_draft():
-    out = run(FakeLLM(sufficient_after=1))
+    out = run(FakeLLM())
     assert out["rejected_draft"] is None and out["verified"]
 
 
@@ -68,19 +67,25 @@ def test_bad_json_is_retried_once():
 
 
 def test_original_question_is_always_the_first_query():
-    out = run(FakeLLM(sufficient_after=1))
+    out = run(FakeLLM())
     assert out["queries"][0] == "how do I fix a startup error?"
 
 
 def test_evidence_is_capped_to_top_chunks():
     from repolens.config import TOP_EVIDENCE
-    out = run(FakeLLM(sufficient_after=3))
-    assert len(out["evidence"]) <= TOP_EVIDENCE and len(out["pool"]) == 3
+
+    @tool
+    def search_docs(query: str) -> list[dict]:
+        """fake"""
+        return [{"id": i * 10, "source": "s", "title": "t", "url": "u", "text": "x"} for i in range(TOP_EVIDENCE + 5)]  # gaps: never merged
+
+    out = build_agent("x/y", FakeLLM(), tools=[search_docs], rerank_fn=lambda q, hits, k: hits[:k])("q error?")
+    assert len(out["evidence"]) == TOP_EVIDENCE and len(out["pool"]) == TOP_EVIDENCE + 5
 
 
 def test_every_step_is_timed_in_the_trace():
     import re
-    out = run(FakeLLM(sufficient_after=1))
+    out = run(FakeLLM())
     steps = ["plan", "evidence", "grade", "draft", "verify"]
     for step in steps:
         line = next(t for t in out["trace"] if t.startswith(step))
@@ -101,6 +106,14 @@ def test_adjacent_chunks_from_one_doc_are_merged_in_document_order():
     assert merge_adjacent([{"id": "x", "source": "s", "title": "t", "text": "t"}] * 2)[0]["text"] == "t"  # non-numeric ids pass through
 
 
+def test_length_cap_is_per_chunk_so_merged_neighbours_all_reach_the_prompt():
+    from repolens.agent import _ev_block, merge_adjacent
+    from repolens.config import EVIDENCE_CHARS
+    ev = [{"id": i, "source": "a.md", "title": "t", "text": c * (EVIDENCE_CHARS + 50)} for i, c in [("6", "X"), ("7", "Y"), ("20", "Z")]]
+    block = _ev_block(merge_adjacent(ev))
+    assert [block.count(c) for c in "XYZ"] == [EVIDENCE_CHARS] * 3
+
+
 def test_grade_and_draft_run_at_the_same_time_and_a_draft_for_insufficient_evidence_is_discarded():
     import threading
 
@@ -113,26 +126,22 @@ def test_grade_and_draft_run_at_the_same_time_and_a_draft_for_insufficient_evide
                 Meet.barrier.wait()
             return super().invoke(prompt)
 
-    out = run(Meet(sufficient_after=1))
+    out = run(Meet())
     assert out["verified"] and out["answer"] == "Use lifespan [1]."
     assert any(t.startswith("draft: kept, ran in parallel") for t in out["trace"])
 
-    out = run(FakeLLM(sufficient_after=2))  # first round insufficient: its speculative draft is thrown away
-    assert [t.split(",")[0] for t in out["trace"] if t.startswith("draft:")] == ["draft: discarded", "draft: kept"]
+    out = run(FakeLLM(sufficient=False))  # the speculative draft is thrown away
+    assert [t.split(",")[0] for t in out["trace"] if t.startswith("draft:")] == ["draft: discarded"]
 
 
-def test_a_failed_speculative_draft_does_not_break_a_run_that_rewrites():
-    class DraftFailsOnce(FakeLLM):
-        failed = False
-
+def test_a_failed_speculative_draft_does_not_break_a_run_that_gives_up():
+    class DraftFails(FakeLLM):
         def invoke(self, prompt):
-            if "Answer the question" in prompt and not DraftFailsOnce.failed:
-                DraftFailsOnce.failed = True
+            if "Answer the question" in prompt:
                 raise RuntimeError("model hiccup")
             return super().invoke(prompt)
 
-    out = run(DraftFailsOnce(sufficient_after=2))
-    assert out["verified"] and out["retries"] == 1
+    assert run(DraftFails(sufficient=False))["answer"] == UNSURE
 
 
 def test_tool_choice_llm_is_skipped_for_plain_docs_questions_and_used_for_release_or_error_cues():
@@ -147,7 +156,7 @@ def test_tool_choice_llm_is_skipped_for_plain_docs_questions_and_used_for_releas
 
     def ask(q):
         Counting.calls = 0
-        out = build_agent("x/y", Counting(sufficient_after=0), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])(q)
+        out = build_agent("x/y", Counting(), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])(q)
         return out, Counting.calls
 
     out, n = ask("How do I enable CORS?")
@@ -160,22 +169,20 @@ def test_tool_choice_llm_is_skipped_for_plain_docs_questions_and_used_for_releas
 
 def test_on_step_reports_each_node_and_returns_the_same_result():
     seen = []
-    agent = build_agent("x/y", FakeLLM(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, hits, k: hits[:k])
+    agent = build_agent("x/y", FakeLLM(), tools=[search_docs], rerank_fn=lambda q, hits, k: hits[:k])
     out = agent("how do I fix a startup error?", on_step=lambda s: seen.append(s["trace"][-1].split(":")[0]))
     assert seen[0] == "plan" and seen[-1] == "verify" and out["answer"] == "Use lifespan [1]." and out["verified"]
 
 
-def test_fast_verify_skips_the_llm_check_only_on_first_pass_answers(monkeypatch):
+def test_fast_verify_skips_the_llm_check(monkeypatch):
     import repolens.agent as agent_mod
     monkeypatch.setattr(agent_mod, "FAST_VERIFY", True)
-    out = run(FakeLLM(sufficient_after=1, supported=False))  # the LLM verifier would reject this, but it is skipped
+    out = run(FakeLLM(supported=False))  # the LLM verifier would reject this, but it is skipped
     assert out["verified"] and "skipped" in out["verify_reason"]
-    out = run(FakeLLM(sufficient_after=2, supported=False))  # one rewrite happened: the LLM check runs and rejects
-    assert not out["verified"] and out["answer"] == UNSURE
 
 
 def test_second_rerank_is_skipped_when_the_whole_pool_fits():
     calls = []
-    agent = build_agent("x/y", FakeLLM(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, h, k: calls.append(1) or h[:k])
+    agent = build_agent("x/y", FakeLLM(), tools=[search_docs], rerank_fn=lambda q, h, k: calls.append(1) or h[:k])
     agent("how do I fix a startup error?")
     assert calls == []

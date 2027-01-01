@@ -40,7 +40,7 @@ def ask(repo: str, question: str, agent, log: bool = True, on_step=None) -> dict
         "repo": repo, "question": question, "duration_s": duration,
         "provider": PROVIDER, "model": MODEL, "grader_model": GRADER_MODEL,
         "tokens": tokens, "cost_usd": _cost(tokens),  # embedding and rerank run locally and are not counted
-        "verified": out.get("verified", False), "rewrites": out.get("retries", 0), "answer": out["answer"],
+        "verified": out.get("verified", False), "answer": out["answer"],
         "verify_reason": out.get("verify_reason"), "rejected_draft": out.get("rejected_draft"),  # set only when verify ran / rejected
         # only the chunks that were given to the model (top evidence, ranked by score vs the ORIGINAL question); ids match chunks/<repo>/
         "sources": [{"id": e["id"], "source": e["source"], "title": e["title"], "score": round(e.get("score", 0.0), 3)}

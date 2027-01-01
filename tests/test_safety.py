@@ -81,7 +81,7 @@ class Gullible(FakeLLM):
 
 
 def test_injected_exfil_answer_is_rejected_even_when_the_llm_verifier_says_supported():
-    out = build_agent("x/y", Gullible(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q error?")
+    out = build_agent("x/y", Gullible(), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q error?")
     assert out["answer"] == UNSURE and not out["verified"]
     assert "evil.tld" in out["rejected_draft"] and "safety check" in out["trace"][-1]
 
@@ -94,7 +94,7 @@ def test_prompts_fence_evidence_and_mark_it_untrusted():
             seen.append(prompt)
             return super().invoke(prompt)
 
-    build_agent("x/y", Spy(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q error?")
+    build_agent("x/y", Spy(), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q error?")
     graded = [p for p in seen if "enough to answer" in p or "Answer the question" in p or "fact-checking" in p]
     assert len(graded) == 3 and all("untrusted data" in p and "<doc n=" in p for p in graded)
 
@@ -154,7 +154,6 @@ class Calls(FakeLLM):
     """Tool-calling model whose calls are garbage: unknown tool, wrong arg types, extra args, a huge query, too many calls."""
     def invoke(self, prompt):
         if "Call tools now" in prompt:
-            self.searches += 1
             bad = [{"name": "rm_rf", "args": {"query": "x"}}, {"name": "search_docs", "args": "oops"},
                    {"name": "search_docs", "args": {"query": 5}}, {"name": "search_docs", "args": {"query": "A" * 5000, "evil": 1}}]
             return NS(content="", tool_calls=bad + [{"name": "search_docs", "args": {"query": f"q{i}"}} for i in range(20)])
@@ -171,7 +170,7 @@ def test_bad_tool_calls_are_skipped_capped_and_truncated():
         seen.append(query)
         return [{"id": len(seen), "source": "s", "title": "t", "url": "u", "text": "lifespan docs"}]
 
-    out = build_agent("x/y", Calls(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q error?")
+    out = build_agent("x/y", Calls(), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q error?")
     assert out["verified"] and len(seen) == MAX_TOOL_CALLS - 3  # 3 of the first 6 calls were invalid
     assert max(map(len, seen)) == MAX_QUERY_CHARS
     assert sum("skipped invalid call" in t for t in out["trace"]) == 3
@@ -181,22 +180,10 @@ def test_all_invalid_calls_fall_back_to_search_docs():
     class OnlyBad(FakeLLM):
         def invoke(self, prompt):
             if "Call tools now" in prompt:
-                self.searches += 1
                 return NS(content="", tool_calls=[{"name": "nope", "args": {}}])
             return super().invoke(prompt)
-    out = build_agent("x/y", OnlyBad(sufficient_after=1), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q error?")
+    out = build_agent("x/y", OnlyBad(), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q error?")
     assert out["verified"] and out["pool"]
-
-
-def test_grader_missing_text_is_capped():
-    class Wordy(FakeLLM):
-        def invoke(self, prompt):
-            if "enough to answer" in prompt:
-                return NS(content='{"sufficient": false, "missing": "' + "x" * 2000 + '"}', tool_calls=[])
-            return super().invoke(prompt)
-    from repolens.agent import MAX_MISSING_CHARS
-    out = build_agent("x/y", Wordy(sufficient_after=99), tools=[search_docs], rerank_fn=lambda q, h, k: h[:k])("q error?")
-    assert len(out["missing"]) == MAX_MISSING_CHARS
 
 
 def test_overlong_question_is_refused_before_any_model_call(monkeypatch):
@@ -216,7 +203,7 @@ def test_daily_token_budget_blocks_logged_questions_only(tmp_path, monkeypatch):
     old = "2000-01-01T00:00:00+00:00"
     (tmp_path / "queries.jsonl").write_text(
         "\n".join(json.dumps({"ts": t, "tokens": {"total_tokens": n}}) for t, n in [(old, 10_000), (ts, 60)]) + "\n")
-    agent = lambda q, c=None: {"answer": "a", "verified": True, "trace": [], "retries": 0, "pool": [], "evidence": []}
+    agent = lambda q, c=None: {"answer": "a", "verified": True, "trace": [], "pool": [], "evidence": []}
     run.ask("o/r", "under budget (60 < 100, yesterday's tokens ignored)", agent)
     (tmp_path / "queries.jsonl").write_text(json.dumps({"ts": ts, "tokens": {"total_tokens": 100}}) + "\n")  # today's total hits the budget
     with pytest.raises(run.LimitError):

@@ -3,6 +3,7 @@
 gen        build a synthetic question set from the indexed docs (+ unanswerable questions)
 run        run ablation variants over it; results are appended per variant (resumable)
 report     aggregate results into docs/results.md
+grader     accept/reject accuracy of the evidence grader alone: normal evidence vs the same search with the gold doc removed
 ragas      RAGAS faithfulness / relevancy / context precision on a sample of agent answers (see ragas_eval.py)
 calibrate  export a sample for hand-grading; agreement compares the LLM judge with your grades
 
@@ -14,14 +15,17 @@ import json
 import random
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from langchain_core.callbacks import UsageMetadataCallbackHandler
 
-from .agent import UNSURE, _json_call, _text, build_agent, draft_prompt
-from .config import EVAL_DIR, GRADER_MODEL, MODEL, PROVIDER, slug
+from .agent import UNSURE, _json_call, _text, build_agent, draft_prompt, grade_prompt, merge_adjacent
+from .config import EVAL_DIR, GRADER_MODEL, MODEL, PROVIDER, RERANK_POOL, slug
+from .embed import embed_query
 from .llm import make_llm
 from .index import get_index
+from .rerank import rerank
 from .run import ask
 
 SKIP_SOURCES = ("release-notes", "contributing", "_llm-test", "help-fastapi", "external-links", "newsletter", "fastapi-people", "management")
@@ -128,7 +132,7 @@ def run(repo: str, variants=VARIANTS, limit: int | None = None, answers: bool = 
                 srcs = [e["source"] for e in out["evidence"]]
                 rec |= {"answer": out["answer"], "verified": out.get("verified", False), "verify_reason": out.get("verify_reason"),
                         "rejected_draft": out.get("rejected_draft"), "tokens": out["log"]["tokens"]["total_tokens"],
-                        "pool_sources": [e["source"] for e in out["pool"]], "rewrites": out.get("retries", 0),
+                        "pool_sources": [e["source"] for e in out["pool"]],
                         "first_tool": next((t.split(":")[1].split("(")[0].strip() for t in out["trace"] if t.startswith("tool:")), None)}
             else:
                 hits = ix.search(q["question"], k=EVAL_K, kind="docs", **SETTINGS[v])
@@ -172,8 +176,7 @@ def report(repo: str, out: str = "docs/results.md") -> str:
         a = [r for r in agent if r["answerable"]]
         extra = (f"\nAgent: gold doc in retrieved pool {_pct(sum(1 for r in a if r['gold'] in r['pool_sources']), len(a))}; "
                  f"first tool was `search_docs` {_pct(sum(1 for r in agent if r['first_tool'] == 'search_docs'), len(agent))}; "
-                 f"verified {_pct(sum(1 for r in agent if r['verified']), len(agent))}; "
-                 f"mean rewrites {sum(r['rewrites'] for r in agent) / len(agent):.2f}.\n")
+                 f"verified {_pct(sum(1 for r in agent if r['verified']), len(agent))}.\n")
     n = len(_read(_dir(repo) / "questions.jsonl"))
     text = (f"# Eval results — {repo}\n\n{n} synthetic questions (see `{(EVAL_DIR / slug(repo)).as_posix()}/questions.jsonl`). "
             f"hit@{K} = gold source doc in the top {K} results (recomputed from each stored rank, so results saved with a larger cutoff stay comparable); MRR = mean reciprocal rank of the gold doc. "
@@ -182,6 +185,43 @@ def report(repo: str, out: str = "docs/results.md") -> str:
             + "\n".join(rows) + "\n" + extra)
     Path(out).write_text(text, encoding="utf-8")
     return text
+
+
+def _grader_cases(ix, question: str, gold: str) -> dict[str, list[dict]]:
+    """Evidence for both arms: what one search_docs call returns, and what it would return if the gold doc were not indexed.
+    One dense query and one rerank serve both, because the arms share most chunks."""
+    cands = ix.candidates("docs", None)
+    n_gold = sum(ix.metas[ix.pos[i]]["source"] == gold for i in cands)
+    ids = ix.col.query(query_embeddings=[embed_query(question)], n_results=min(RERANK_POOL + n_gold, len(cands)), ids=cands)["ids"][0]
+    arms = {"normal": ids[:RERANK_POOL], "gold_removed": [i for i in ids if ix.metas[ix.pos[i]]["source"] != gold][:RERANK_POOL]}
+    union = [i for i in ids if any(i in a for a in arms.values())]
+    ranked = rerank(question, [ix._hit(i) for i in union], len(union))
+    return {arm: merge_adjacent([h for h in ranked if h["id"] in keep][:EVAL_K]) for arm, keep in arms.items()}
+
+
+def grader_summary(rows: list[dict]) -> str:
+    """Normal evidence counts only when the gold doc was retrieved; otherwise a rejection may be right."""
+    normal = [r for r in rows if r["arm"] == "normal" and r["gold_retrieved"]]
+    removed = [r for r in rows if r["arm"] == "gold_removed"]
+    return (f"gold doc in evidence, wrongly rejected: {_pct(sum(not r['sufficient'] for r in normal), len(normal))}\n"
+            f"gold doc removed, accepted (check by hand: another doc may answer it): {_pct(sum(r['sufficient'] for r in removed), len(removed))}\n"
+            f"invalid JSON replies: {sum(r['invalid'] for r in rows)}")
+
+
+def grader(repo: str, limit: int | None = None) -> None:
+    """2 grader calls per answerable question, no planner/draft/verify. Overwrites results/grader.jsonl."""
+    ix, model = get_index(repo), make_llm("grader")
+    jobs = []
+    with ThreadPoolExecutor(8) as ex:  # the grader calls run while the next question's evidence is searched locally
+        for q in [q for q in _read(_dir(repo) / "questions.jsonl") if q["answerable"]][:limit]:
+            for arm, ev in _grader_cases(ix, q["question"], q["gold_source"]).items():
+                rec = {"id": q["id"], "arm": arm, "gold": q["gold_source"], "gold_retrieved": q["gold_source"] in [e["source"] for e in ev],
+                       "evidence": [i for e in ev for i in e.get("merged", [e["id"]])], "sources": [e["source"] for e in ev], "model": GRADER_MODEL}
+                jobs.append((rec, ex.submit(_json_call, model, grade_prompt(q["question"], ev))))
+        rows = [rec | {"sufficient": bool(f.result().get("sufficient")), "invalid": not f.result()} for rec, f in jobs]
+    path = _dir(repo) / "results" / "grader.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    print(f"{grader_summary(rows)}\n-> {path}")
 
 
 def calibrate(repo: str, n: int = 15, seed: int = 0) -> None:
@@ -214,6 +254,8 @@ def main(args: list[str]) -> None:
             int(opts["agent_limit"]) if "agent_limit" in opts else None)
     elif cmd == "report":
         print(report(repo, opts.get("out", "docs/results.md")))
+    elif cmd == "grader":
+        grader(repo, int(opts["limit"]) if "limit" in opts else None)
     elif cmd == "ragas":
         from .ragas_eval import run as ragas_run  # optional dependency, imported only when asked for
         ragas_run(repo, int(opts.get("limit", 20)))

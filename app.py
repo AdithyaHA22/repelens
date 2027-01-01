@@ -93,7 +93,7 @@ with logs_tab:
     else:
         st.dataframe(pd.DataFrame([{"time": r["ts"], "question": r["question"], "seconds": r["duration_s"],
                                     "tokens": r["tokens"]["total_tokens"], "verified": r["verified"],
-                                    "rewrites": r["rewrites"], "sources": len(r.get("sources", r.get("retrieved", [])))}
+                                    "sources": len(r.get("sources", r.get("retrieved", [])))}
                                    for r in reversed(log)]), width="stretch", hide_index=True)
         pick = st.selectbox("Inspect query", [r["ts"] + " — " + r["question"] for r in reversed(log)])
         r = next(r for r in log if r["ts"] + " — " + r["question"] == pick)
