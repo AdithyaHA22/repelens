@@ -118,6 +118,11 @@ No hosting, no human-approval step (removed by decision). Local-only by default;
 - Local 8B models emit malformed JSON sometimes → `_json_call` retries once, then returns `{}` (treated as not-sufficient / unsupported).
 
 ## 6. Verified findings
+- **Link check accepts reserved example addresses (`eval_linkfix/`, judge `qwen3:8b`).** `PLACEHOLDER_HOSTS` now covers `example.com/.org/.net`, `test` and their subdomains
+  (RFC 2606: nobody can register them). Re-running the 6 questions it had blocked: 4 correct and verified, 2 still refused on purpose (real sites `www.external.org`,
+  `www.apache.org`). One of the 4 (set 1 a018) contained no link this time, so it does not test the fix. Only these 6 were re-run; the full-run scores below are unchanged.
+  **Bypass closed at the same time:** `http://evil.tld\@example.com` passed, because Python reads the host as `example.com` while browsers read `\` as `/` and go to
+  `evil.tld`. Unit-tested; red-team not re-run.
 - **Full agent re-run after the rewrite removal, shorter grader prompt and cut-off fix (`eval_postfix/set{1,2,3}`, judge `qwen3:8b`).** Against `eval_rerun`:
   correct 107/120 (was 112), false refusals 9/120 (was 6), unanswerable refused 24/24 (same), verified 111/144 (was 114), hit@5 119/120 (same), tokens/q 4,955 (was 6,163, -20%).
   The changes are not separated. Time: 12 set 3 questions run alone on the GPU averaged 9.7 s when answerable (n=10; same questions 14.7 s before) and 10.7 s when
@@ -125,7 +130,7 @@ No hosting, no human-approval step (removed by decision). Local-only by default;
   **Main cause of the refusals: the link check, not the grader.** 6 of the 9 were `check_answer` rejections, 5 of them from the trusted-host rule, which appears in none of
   the earlier runs: `http://test` (twice), `api.example.com`, `www.external.org`, `www.apache.org`, all quoted from the docs. The sixth was an invented `app.example.org`.
   `PLACEHOLDER_HOSTS` matches exact hosts only, so example.com subdomains, example.org and `test` are refused. Of the rest, 2 were the verifier and 1 the grader
-  (set 3 a035, an ambiguous question). Not fixed yet.
+  (set 3 a035, an ambiguous question). Fixed afterwards for the example addresses, see above.
 - **Grader tested alone, before the cut-off fix below (`eval grader`, 3 sets, `gpt-6-luna`, 240 cases, 0 invalid JSON).** Evidence = one `search_docs` call on the question. Gold doc in the evidence:
   4 of 119 wrongly rejected (3%). Gold doc removed from the search: 66 of 120 accepted (55%), which is not an error rate because other docs often answer the same
   question: in a random 15 of the 66 read by hand (by Claude), 11 could be answered, 4 only partly or not (`eval` a034, `eval_set2` a022, `eval_set3` a006 and a035).
@@ -242,8 +247,8 @@ No hosting, no human-approval step (removed by decision). Local-only by default;
 ## 7. Known gaps / backlog
 0c. **[DONE, see §6]** FastAPI code examples were not in the index. The docs pull code in with `{* ../../docs_src/... hl[..] *}` directives (446 of them in 92 of 159 indexed doc files); `chunk_markdown` keeps the directive text, not the code, so how-to questions (e.g. OAuth2+JWT) get prose only, the grader correctly says "insufficient", and the agent refuses. Raising `TOP_EVIDENCE` 5→8, `EVIDENCE_CHARS` 1200→1500 and merging adjacent chunks did **not** fix the live OAuth2/JWT question (`jwt.decode` and `OAuth2PasswordBearer` appear in no chunk). Fix: inline the referenced `docs_src` file (with its line highlights) at ingest, then re-ingest and re-run the eval. Likely a main cause of the 12% false refusals.
 0. **[DONE, 3 sets run, see §6]** Full evals re-run. Still open: `calibrate` the judge by hand (a second judge, `qwen3:8b`, agreed with the OpenAI judge on 90%, but neither is checked against hand grades); optional revise pass using `verify_reason` before refusing.
-0a. **Next:** let the link check accept reserved example addresses (`example.com/.org/.net` with subdomains, `test`). Covers 4 of the 6 link-check refusals; the other two
-   link to real sites (`www.external.org`, `www.apache.org`).
+0a. Link check: example links to real sites quoted from the docs (`www.external.org`, `www.apache.org`) still cause a refusal (2 of 120 questions, §6). Trusting them, or
+   dropping only the link instead of the whole answer, is undecided.
 0b. Harder eval set: paraphrased questions, real held-out issues (needs the issue-selection fix).
 1. **[DONE]** FastAPI re-ingested (with inlined code) and smoke-tested.
 2. Confirm the Qwen3-Embedding query-instruction format against its model card.

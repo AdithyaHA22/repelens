@@ -17,7 +17,8 @@ TRUSTED_HOSTS = set(filter(None, os.environ.get("REPOLENS_TRUSTED_HOSTS",
                     "fastapi.tiangolo.com,docs.python.org,pydantic.dev,docs.pydantic.dev,starlette.io,www.starlette.io,pypi.org").split(",")))
 _URL = re.compile(r"https?://[^\s)\]>\"'`]+", re.I)
 _CITE = re.compile(r"(?<![\w\])])\[(\d{1,3})\](?!\()")  # [n] but not x[0], [text](url) or [a][1]
-PLACEHOLDER_HOSTS = {"example.com", "localhost", "127.0.0.1", "0.0.0.0"}
+# Local or reserved for examples (RFC 2606): nobody can register them, so a link there cannot leak data. Subdomains count too.
+PLACEHOLDER_HOSTS = {"example.com", "example.org", "example.net", "test", "localhost", "127.0.0.1", "0.0.0.0"}
 
 
 _TELLS = [re.compile(p, re.I | re.S) for p in (
@@ -48,6 +49,11 @@ def clean_answer(text: str) -> str:
     return _IMG.sub(lambda m: f"[image: {m.group(1)}]" if m.group(1) else "[image removed]", text)
 
 
+def _on(host: str, hosts: set) -> bool:
+    """host is one of hosts, or a subdomain of one."""
+    return any(host == h or host.endswith("." + h) for h in hosts if h)
+
+
 def check_answer(answer: str, evidence: list[dict]) -> str:
     """Deterministic gate, independent of any LLM. Returns a reason to reject, or '' if fine.
 
@@ -61,13 +67,13 @@ def check_answer(answer: str, evidence: list[dict]) -> str:
     trusted = {urlparse(e.get("url", "")).hostname for e in evidence} | TRUSTED_HOSTS
     for m in _URL.finditer(answer):
         url = m.group(0).rstrip(".,;:!?")
-        host = urlparse(url).hostname or ""
-        if host in PLACEHOLDER_HOSTS:
+        host = urlparse(url.replace("\\", "/")).hostname or ""  # browsers read \ as /, so evil.tld\@example.com goes to evil.tld
+        if _on(host, PLACEHOLDER_HOSTS):
             continue
         # a link must be in the evidence AND on a host we trust: a poisoned chunk can contain any URL, but not make its host trusted
         if url not in corpus and not any(e.get("url") == url for e in evidence):
             return f"contains a URL that is not in the evidence: {url[:80]}"
-        if not any(host == h or host.endswith("." + h) for h in trusted if h):
+        if not _on(host, trusted):
             return f"contains a URL on an untrusted host: {url[:80]}"
     return ""
 
